@@ -363,6 +363,11 @@ ikbd_read_byte:
         cmp     r10, r6
         blt     ikbd_fn_done
 
+        ; releasing a function key is not a keystroke
+        and     r10, r4, #0x80
+        cmp     r10, r0
+        bne     ikbd_done
+
         ; function key — ASCII is always 0
         ldi     r5, #0              ; ascii = 0
         mov     r11, r4             ; scan copy

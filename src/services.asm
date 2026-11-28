@@ -373,7 +373,8 @@ irq_ide_handler:
 ; Mirrors original GLABIOS.ASM INT_08_PROC exactly:
 ;   1. Increment BDA timer counter (dword at BDA_TIMER / BDA_TIMER_TICKS)
 ;   2. Decrement floppy motor shutoff counter; turn off if expired
-;   3. Call INT 1Ch user timer chain
+;   3. Forward the tick to a running x86 guest as its IRQ0
+;   4. Call INT 1Ch user timer chain
 ; EOI is handled by the caller (irq_timer_handler or irq_rtc_handler) via 8259A.
 ;----------------------------------------------------------------------------;
 INT_08_PROC:
@@ -403,7 +404,18 @@ INT_08_PROC:
         ; counter hit 0: turn off motor (no FDC on Saffron â€” no-op)
 int08_no_motor:
 
-        ; [3] Call INT 1Ch user timer chain via vector table
+        ; [3] x86 guest: forward the tick as its IRQ0 (docs/x86accel.md §14).
+        ;     The card drops it when no guest is running.
+        ldiu    r10, #X86_GUEST_READY
+        ld.8    r11, [r10]
+        cmp     r11, r0
+        beq     int08_no_guest
+        ldiu    r10, #(X86ACCEL_BASE + X86ACCEL_IRQ_RAISE)
+        ldi     r11, #1
+        st.32   [r10], r11
+int08_no_guest:
+
+        ; [4] Call INT 1Ch user timer chain via vector table
         ldiu    r10, #VECTOR_TABLE
         ldi     r11, #(0x1C * 8)
         add     r10, r10, r11

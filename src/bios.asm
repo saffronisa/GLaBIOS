@@ -390,6 +390,7 @@ X86_GUEST_MEM_KB equ    636         ; guest BDA memory size (INT 12h)
 X86ACCEL_GPAGE_IDX equ  0x50        ; x86accel page-list registers (x86accel.md 13)
 X86ACCEL_GPAGE_PA  equ  0x54
 X86ACCEL_GMAP_CTL  equ  0x58
+X86ACCEL_IRQ_RAISE equ  0x5C        ; W: bit n raises guest ISA IRQ n (docs/x86accel.md §14)
 PTE_V           equ     0x01
 PTE_RWX         equ     0x0F        ; V | R | W | X
 PTE_RW          equ     0x07        ; V | R | W
