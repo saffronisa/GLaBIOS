@@ -308,9 +308,11 @@ xbd_ld_ax_go:
         or      r3, r3, r11             ; AX = word (and/or clear CF)
         bra     xbd_write_back
 
+; INT 10h has no error return: the caller's FLAGS come back untouched
+; (patching them from the Saffron FLAGS left a stray CF=1 behind).
 xbd_int10:
         call    INT_10_PROC
-        bra     xbd_write_back
+        bra     xbd_write_regs
 xbd_int13:
         call    INT_13_PROC
         bra     xbd_write_back
@@ -320,17 +322,60 @@ xbd_int14:
 xbd_int16:
         call    INT_16_PROC
         bra     xbd_write_back
+; INT 1Ah AH=00h/01h in page-list mode: the guest's own tick count (guest
+; BDA 0040:006C), which its IRQ0 handler advances.  Everything else (RTC
+; time/date) goes to INT_1A_PROC.
 xbd_int1a:
+        ldiu    r10, #X86_GUEST_READY
+        ld.8    r11, [r10]
+        cmp     r11, r0
+        beq     xbd_1a_bios
+        shr     r11, r3, #8
+        and     r11, r11, #0xFF         ; AH
+        cmp     r11, r0
+        beq     xbd_1a_read
+        ldi     r12, #1
+        cmp     r11, r12
+        beq     xbd_1a_set
+xbd_1a_bios:
         call    INT_1A_PROC
+        bra     xbd_write_back
+xbd_1a_read:                            ; CX:DX = ticks, AL = midnight flag (cleared)
+        ldiu    r10, #BDA_TIMER
+        ldiuh   r10, #X86_WINDOW_HI
+        ld.16   r11, [r10]
+        ldi     r12, #-65536
+        and     r6, r6, r12
+        or      r6, r6, r11             ; DX = low word
+        ld.16   r11, [r10 + 2]
+        and     r5, r5, r12
+        or      r5, r5, r11             ; CX = high word
+        ldiu    r10, #BDA_MIDNIGHT
+        ldiuh   r10, #X86_WINDOW_HI
+        ld.8    r11, [r10]
+        st.8    [r10], r0
+        ldi     r12, #-256
+        and     r3, r3, r12
+        or      r3, r3, r11             ; AL = midnight flag
+        bra     xbd_1a_ok
+xbd_1a_set:                             ; ticks = CX:DX, midnight flag cleared
+        ldiu    r10, #BDA_TIMER
+        ldiuh   r10, #X86_WINDOW_HI
+        st.16   [r10], r6
+        st.16   [r10 + 2], r5
+        ldiu    r10, #BDA_MIDNIGHT
+        ldiuh   r10, #X86_WINDOW_HI
+        st.8    [r10], r0
+xbd_1a_ok:
+        rflags  r10
+        ldi     r12, #-16385            ; ~0x4000: CF = 0
+        and     r10, r10, r12
+        wflags  r10
+        bra     xbd_write_back
 
 xbd_write_back:
         rflags  r10                     ; capture CF/ZF before anything else
-        st.32   [r21 + 0x10], r3       ; EAX
-        st.32   [r21 + 0x1C], r4       ; EBX
-        st.32   [r21 + 0x14], r5       ; ECX
-        st.32   [r21 + 0x18], r6       ; EDX
-        st.32   [r21 + 0x28], r7       ; ESI
-        st.32   [r21 + 0x2C], r8       ; EDI
+        call    xbd_store_regs
         ; guest EFLAGS: CF (bit 0) ← Saffron CF (bit 14), ZF (bit 6) ← ZF (bit 12)
         ld.32   r12, [r21 + 0x34]
         ldi     r11, #-66               ; ~0x41
@@ -343,10 +388,23 @@ xbd_write_back:
         shl     r11, r11, #6
         or      r12, r12, r11
         st.32   [r21 + 0x34], r12
-
+        bra     xbd_done
+xbd_write_regs:
+        call    xbd_store_regs
+xbd_done:
         pop     r21
         pop     r20
         pop     r1
+        ret
+
+; EAX-EDI back into the register file (r21 = X86ACCEL_BASE)
+xbd_store_regs:
+        st.32   [r21 + 0x10], r3       ; EAX
+        st.32   [r21 + 0x1C], r4       ; EBX
+        st.32   [r21 + 0x14], r5       ; ECX
+        st.32   [r21 + 0x18], r6       ; EDX
+        st.32   [r21 + 0x28], r7       ; ESI
+        st.32   [r21 + 0x2C], r8       ; EDI
         ret
 
 ;============================================================================;
