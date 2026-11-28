@@ -752,8 +752,8 @@ ikbd_icns_break:
         ; clear FLAGS2 key-down bit
         ldi     r10, #BDA_KB_FLAGS2
         ld.8    r11, [r10]
-        and     r11, r11, r5
-        xor     r11, r11, r5        ; clear: r11 & ~r5
+        or      r11, r11, r5
+        xor     r11, r11, r5        ; clear: r11 & ~r5 (set, then flip off)
         st.8    [r10], r11
         bra     ikbd_done
 
@@ -772,8 +772,8 @@ ikbd_not_icns:
         or      r12, r12, r11       ; make: set
         bra     ikbd_ca_write
 ikbd_ca_break:
-        and     r12, r12, r11
-        xor     r12, r12, r11       ; break: clear
+        or      r12, r12, r11
+        xor     r12, r12, r11       ; break: clear (r12 & ~r11)
 ikbd_ca_write:
         ldi     r10, #BDA_KB_FLAGS2
         st.8    [r10], r12
@@ -788,8 +788,8 @@ ikbd_not_icns_1:
         or      r11, r11, r5        ; make: set bit
         bra     ikbd_flag_write
 ikbd_flag_clear:
-        and     r11, r11, r5
-        xor     r11, r11, r5        ; break: clear bit
+        or      r11, r11, r5
+        xor     r11, r11, r5        ; break: clear bit (r11 & ~r5)
         ; ALT release: flush KB_ALT accumulator if non-zero
         and     r10, r5, #KBF1_K1AL
         cmp     r10, r0
