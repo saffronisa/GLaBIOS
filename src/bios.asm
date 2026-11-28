@@ -550,6 +550,8 @@ ATA_SCRATCH     equ     0x00000800  ; 512-byte MBR read buffer
 ; RAM test parameters
 ;----------------------------------------------------------------------------;
 RAMTEST_START   equ     0x0000
+BIOS_SCRATCH_END equ    0x8000      ; 0x0000–0x7FFF: IVT/BDA/buffers/x86 ctx/stack
+STACK_TOP       equ     0x7FFC      ; initial r2; grows down inside the scratch area
 RAMTEST_END     equ     0xA0000     ; 640 KB conventional
 RAMTEST_STEP    equ     0x0400      ; 1 KB stride
 RAMTEST_PAT     equ     0x55        ; write/verify pattern
@@ -642,7 +644,8 @@ EQUIP_GAM_BIT   equ     12      ; game port present
 EQUIP_LPT_BIT   equ     14      ; LPT ports [15:14]
 VID_ROM         equ     0x00    ; EGA/VGA/Option ROM
 VID_CGA40       equ     0x01    ; CGA 40 col
-VID_CGA80       equ     0x02    ; CGA 80 col (default for Saffron)
+VID_CGA80       equ     0x02    ; equipment-flags video code: CGA 80×25 colour
+VID_MODE_TEXT80 equ     0x03    ; BDA video mode 3: 80×25 colour text (IBM numbering)
 VID_MDA         equ     0x03    ; MDA
 
 ; Default equipment flags for Saffron (CGA 80-col, 256K+ RAM, no FPU, no FDC)

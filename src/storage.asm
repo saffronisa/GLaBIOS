@@ -57,15 +57,132 @@
 ;============================================================================;
 
 ;----------------------------------------------------------------------------;
-; INT_13_PROC — INT 13h disk services entry point
+; INT_13_PROC — INT 13h disk services, BIOS INT ABI (x86 register shadow)
 ;
-; Dispatches on AH for hard drives (DL >= 0x80).
-; Floppy requests (DL < 0x80) are all stubbed out (FDC_ENABLE = 0).
-;
-; Input:  AH = function, DL = drive, AL/CX/DX/ES:BX per function
-; Output: AH = status (0 = success), CF = 0 success / 1 error
+; in:  r3 = EAX (AH = function, AL = count), r4 = EBX (BX = buffer offset),
+;      r5 = ECX (CH, CL), r6 = EDX (DH = head, DL = drive), r9 = ES base
+;      (flat buffer = r9 + BX)
+; out: AH = status (0 = ok), CF = error; AL = sectors done (02h–04h);
+;      AH=08h: BL = type, CX/DX = geometry; AH=15h: CX:DX = sector count.
+;      Registers a function does not return are passed back unchanged.
+; Preserves everything except r3–r6 and r10–r12.
 ;----------------------------------------------------------------------------;
 INT_13_PROC:
+        push    r1
+        push    r7
+        push    r8
+        push    r9
+        push    r20
+        push    r21
+        push    r22
+        push    r23
+        mov     r20, r3                 ; EAX
+        mov     r21, r4                 ; EBX
+        mov     r22, r5                 ; ECX
+        mov     r23, r6                 ; EDX
+        ; unpack into the core layout
+        and     r10, r4, #0xFFFF
+        add     r9, r9, r10             ; flat buffer = ES base + BX
+        and     r8, r6, #0xFF           ; DL
+        shr     r7, r6, #8
+        and     r7, r7, #0xFF           ; DH
+        and     r6, r22, #0xFF          ; CL
+        shr     r5, r22, #8
+        and     r5, r5, #0xFF           ; CH
+        and     r4, r3, #0xFF           ; AL
+        shr     r3, r3, #8
+        and     r3, r3, #0xFF           ; AH
+        call    int13_core              ; r3 = status, r4..r8 = results, r10 = CF
+        mov     r9, r10                 ; keep CF (r9 is restored at exit)
+
+        ; EAX = EAX[31:16] | status<<8 | AL
+        ldi     r11, #-65536
+        and     r12, r20, r11
+        and     r3, r3, #0xFF
+        shl     r3, r3, #8
+        or      r3, r3, r12
+        shr     r10, r20, #8
+        and     r10, r10, #0xFF         ; function
+        ldi     r11, #0x08
+        cmp     r10, r11
+        beq     i13o_params
+        ldi     r11, #0x15
+        cmp     r10, r11
+        beq     i13o_type
+        sub     r11, r10, #2
+        ldi     r12, #3
+        cmp     r11, r12
+        bltu    i13o_count              ; AH = 02h..04h
+        and     r12, r20, #0xFF         ; AL unchanged
+        or      r3, r3, r12
+        mov     r4, r21
+        mov     r5, r22
+        mov     r6, r23
+        bra     i13o_flags
+i13o_count:
+        and     r12, r4, #0xFF          ; AL = sectors transferred
+        or      r3, r3, r12
+        mov     r4, r21
+        mov     r5, r22
+        mov     r6, r23
+        bra     i13o_flags
+i13o_params:                            ; AL = 0, BL = type, CX = cyl/sec, DX = head/drives
+        ldi     r11, #-256
+        and     r12, r4, #0xFF
+        and     r4, r21, r11
+        or      r4, r4, r12
+        ldi     r11, #-65536
+        and     r12, r22, r11
+        and     r10, r5, #0xFF
+        shl     r10, r10, #8
+        or      r12, r12, r10
+        and     r10, r6, #0xFF
+        or      r5, r12, r10
+        and     r12, r23, r11
+        and     r10, r7, #0xFF
+        shl     r10, r10, #8
+        or      r12, r12, r10
+        and     r10, r8, #0xFF
+        or      r6, r12, r10
+        bra     i13o_flags
+i13o_type:                              ; AH = type, CX:DX = sector count
+        and     r12, r20, #0xFF
+        or      r3, r3, r12
+        shl     r10, r4, #16
+        and     r12, r6, #0xFFFF
+        or      r10, r10, r12           ; 32-bit sector count
+        ldi     r11, #-65536
+        and     r12, r22, r11
+        shr     r5, r10, #16
+        or      r5, r5, r12             ; CX = high word
+        and     r12, r23, r11
+        and     r6, r10, #0xFFFF
+        or      r6, r6, r12             ; DX = low word
+        mov     r4, r21
+i13o_flags:
+        ; CF = r9 — the final flag-setting instruction (pop/ret keep flags)
+        rflags  r11
+        ldi     r12, #-16385            ; ~(1 << 14)
+        and     r11, r11, r12
+        shl     r12, r9, #14
+        or      r11, r11, r12
+        wflags  r11
+        pop     r23
+        pop     r22
+        pop     r21
+        pop     r20
+        pop     r9
+        pop     r8
+        pop     r7
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; int13_core — internal INT 13h dispatcher
+; in: r3 = AH, r4 = AL, r5 = CH, r6 = CL, r7 = DH, r8 = DL, r9 = flat buffer
+; out: r3 = status, r4–r8 = results, r10 = CF indicator
+;----------------------------------------------------------------------------;
+int13_core:
         push    r1
         push    r20
         push    r21
@@ -88,12 +205,7 @@ INT_13_PROC:
         ; r21 = drive (DL)
         mov     r21, r8
 
-        ; ── AH=1: status — handled before drive check ──────────────────────
-        ldi     r10, #1
-        cmp     r20, r10
-        beq     int_13_status
-
-        ; ── floppy stub (DL < 0x80) ────────────────────────────────────────
+        ; ── floppy (DL < 0x80) has its own dispatcher (incl. AH=01h) ────────
         ; Saffron has no FDC (FDC_ENABLE = 0).
         ; All floppy INT 13h calls return AH=0x01 (bad command), CF=1.
         ldi     r10, #0x80
@@ -105,10 +217,16 @@ INT_13_PROC:
         ldi     r10, #0x80
         sub     r22, r21, r10           ; r22 = drive index (0–3)
 
-        ; Bounds check: drive index must be 0–3
-        ldi     r10, #4
+        ; Bounds check: drive must exist (index < BDA_HD_COUNT, at most 2)
+        ldi     r10, #BDA_HD_COUNT
+        ld.8    r10, [r10]
         cmp     r22, r10
-        bge     int_13_bad_cmd
+        bgeu    int_13_bad_cmd
+
+        ; AH=01h reports the previous status, so test it before clearing it
+        ldi     r10, #1
+        cmp     r20, r10
+        beq     int_13_status
 
         ; Clear last HD status
         ldi     r10, #BDA_HD_LAST_ST
@@ -169,11 +287,15 @@ int_13_reset:
         ; hold reset briefly (a few polls is enough in simulation)
         ldi     r11, #IDE_STATUS
         add     r10, r14, r11
+        ldiu    r12, #100000            ; bounded: a drive may never show BSY
 int_13_reset_wait_bsy:
         ld.8    r11, [r10]
         and     r11, r11, #IDE_BSY
         cmp     r11, r0
-        beq     int_13_reset_wait_bsy   ; wait for BSY to assert
+        bne     int_13_reset_bsy_seen
+        sub     r12, r12, #1
+        bne     int_13_reset_wait_bsy
+int_13_reset_bsy_seen:
         ; deassert SRST
         ldi     r11, #IDE_DEVCTL
         add     r10, r14, r11
@@ -181,11 +303,19 @@ int_13_reset_wait_bsy:
         ; wait for BSY to clear
         ldi     r11, #IDE_STATUS
         add     r10, r14, r11
+        ldiu    r12, #1000000
 int_13_reset_poll:
         ld.8    r11, [r10]
         and     r11, r11, #IDE_BSY
         cmp     r11, r0
+        beq     int_13_reset_ready
+        sub     r12, r12, #1
         bne     int_13_reset_poll
+        ldi     r3, #0x80               ; timeout
+        ldi     r10, #BDA_HD_LAST_ST
+        st.8    [r10], r3
+        bra     int_13_exit_err
+int_13_reset_ready:
 
         ldi     r3, #0                  ; AH = 0 (success)
         ldi     r10, #BDA_HD_LAST_ST
@@ -218,150 +348,107 @@ int_13_status:
 ; Output: AL = sectors transferred, AH = status, CF
 ;----------------------------------------------------------------------------;
 int_13_read:
-        push    r23
-        push    r24
-        push    r25
-
-        ; decode CHS → LBA
-        ; cylinder = CH | ((CL >> 6) << 8)
-        ;          = r5  | ((r6 >> 6) << 8)
-        shr     r23, r6, #6             ; r23 = CL[7:6] (cylinder high 2 bits)
-        shl     r23, r23, #8            ; r23 = cylinder_hi << 8
-        or      r23, r23, r5            ; r23 = full cylinder (10 bits)
-        ; sector = CL[5:0]
-        and     r24, r6, #0x3F          ; r24 = sector (1-based)
-        ; head = DH = r7
-        ; LBA = (cylinder * heads_per_cyl + head) * spt + (sector - 1)
-        ; Use 16 heads/cyl and 63 spt (standard CHS geometry for compat)
-        ldi     r25, #16
-        mul     r10, r23, r25           ; cylinder * 16
-        add     r10, r10, r7            ; + head
-        ldi     r11, #63
-        mul     r10, r10, r11           ; * 63
-        sub     r24, r24, #1            ; sector - 1
-        add     r10, r10, r24           ; + (sector - 1) = LBA
-
-        ; call ata_read_sector: r5=drive, r6=LBA_lo, r7=LBA_hi, r8=count, r9=buf
+        call    int13_chs_lba           ; r10 = LBA, ZF=0 → bad parameters
+        bne     int_13_bad_param
         sub     r5, r21, #0x80          ; drive index
-        mov     r6, r10                 ; LBA lo
-        ldi     r7, #0                  ; LBA hi = 0 (CHS only addresses 28-bit)
-        mov     r8, r4                  ; sector count
-        ; r9 already = buffer address
-
-        call    ata_read_sector
-
-        ; r5 = 0 on success, error code on failure
-        mov     r3, r5                  ; AH = error code (0 = ok)
-        ldi     r10, #BDA_HD_LAST_ST
-        st.8    [r10], r3
-
-        ; AL = sectors transferred (on error = 0, on success = requested count)
-        cmp     r5, r0
-        beq     int_13_read_ok
-        ldi     r4, #0                  ; AL = 0 sectors on error
-        pop     r25
-        pop     r24
-        pop     r23
-        bra     int_13_exit_err
-
-int_13_read_ok:
-        ; r4 already = count (unchanged)
-        pop     r25
-        pop     r24
-        pop     r23
-        bra     int_13_exit_ok
+        mov     r6, r10                 ; LBA
+        ldi     r7, #0
+        mov     r8, r4                  ; count
+        call    ata_read_sector         ; r9 = buffer
+        bra     int_13_xfer_done
 
 ;----------------------------------------------------------------------------;
-; INT 13, 3: Write sectors
-;----------------------------------------------------------------------------;
-; Same parameter layout as INT 13,2 but writes.
+; INT 13, 3: Write sectors — same parameters as AH=02h
 ;----------------------------------------------------------------------------;
 int_13_write:
-        push    r23
-        push    r24
-        push    r25
-
-        shr     r23, r6, #6
-        shl     r23, r23, #8
-        or      r23, r23, r5
-        and     r24, r6, #0x3F
-        ldi     r25, #16
-        mul     r10, r23, r25
-        add     r10, r10, r7
-        ldi     r11, #63
-        mul     r10, r10, r11
-        sub     r24, r24, #1
-        add     r10, r10, r24
-
+        call    int13_chs_lba
+        bne     int_13_bad_param
         sub     r5, r21, #0x80
         mov     r6, r10
         ldi     r7, #0
         mov     r8, r4
-
         call    ata_write_sector
-
-        mov     r3, r5
-        ldi     r10, #BDA_HD_LAST_ST
-        st.8    [r10], r3
-
-        cmp     r5, r0
-        beq     int_13_write_ok
-        ldi     r4, #0
-        pop     r25
-        pop     r24
-        pop     r23
-        bra     int_13_exit_err
-
-int_13_write_ok:
-        pop     r25
-        pop     r24
-        pop     r23
-        bra     int_13_exit_ok
+        bra     int_13_xfer_done
 
 ;----------------------------------------------------------------------------;
-; INT 13, 4: Verify sectors
-;----------------------------------------------------------------------------;
-; Same as read but only checks status; does not return data to caller.
-; Reads sectors into ATA_SCRATCH and discards the data.
+; INT 13, 4: Verify sectors — read each sector into the 512-byte ATA_SCRATCH
+; one at a time (the caller's buffer is not touched).
 ;----------------------------------------------------------------------------;
 int_13_verify:
+        call    int13_chs_lba
+        bne     int_13_bad_param
         push    r23
         push    r24
-        push    r25
-
-        shr     r23, r6, #6
-        shl     r23, r23, #8
-        or      r23, r23, r5
-        and     r24, r6, #0x3F
-        ldi     r25, #16
-        mul     r10, r23, r25
-        add     r10, r10, r7
-        ldi     r11, #63
-        mul     r10, r10, r11
-        sub     r24, r24, #1
-        add     r10, r10, r24
-
+        mov     r23, r10                ; LBA
+        and     r24, r4, #0xFF          ; sectors left
+iv_loop:
         sub     r5, r21, #0x80
-        mov     r6, r10
+        mov     r6, r23
         ldi     r7, #0
-        mov     r8, r4
-        ldi     r9, #ATA_SCRATCH        ; discard data — read to scratch
-
+        ldi     r8, #1
+        ldiu    r9, #ATA_SCRATCH
         call    ata_read_sector
+        cmp     r5, r0
+        bne     iv_done
+        add     r23, r23, #1
+        sub     r24, r24, #1
+        bne     iv_loop
+iv_done:
+        pop     r24
+        pop     r23
+        ; fall through
 
+; r5 = 0 / error code from the ATA routine; AL = r4 on success, 0 on error
+int_13_xfer_done:
         mov     r3, r5
         ldi     r10, #BDA_HD_LAST_ST
         st.8    [r10], r3
-
         cmp     r5, r0
-        pop     r25
-        pop     r24
-        pop     r23
         beq     int_13_exit_ok
+        ldi     r4, #0
+        bra     int_13_exit_err
+
+; AH = 01h invalid parameter (count 0, sector 0/>63, head >15), AL = 0
+int_13_bad_param:
+        ldi     r3, #0x01
+        ldi     r4, #0
+        ldi     r10, #BDA_HD_LAST_ST
+        st.8    [r10], r3
         bra     int_13_exit_err
 
 ;----------------------------------------------------------------------------;
-; INT 13, 5: Format track — not supported on ATA-lite
+; int13_chs_lba — validate CHS + count and convert to LBA (16 heads, 63 spt)
+; in:  r4 = AL count, r5 = CH, r6 = CL, r7 = DH
+; out: r10 = LBA; ZF=1 valid, ZF=0 invalid
+; Clobbers: r11, r12
+;----------------------------------------------------------------------------;
+int13_chs_lba:
+        and     r11, r4, #0xFF
+        cmp     r11, r0
+        beq     icl_bad                 ; count 0
+        and     r12, r6, #0x3F          ; sector (1-based)
+        cmp     r12, r0
+        beq     icl_bad                 ; sector 0
+        ldi     r11, #16
+        cmp     r7, r11
+        bgeu    icl_bad                 ; head > 15
+        shr     r10, r6, #6
+        shl     r10, r10, #8
+        or      r10, r10, r5            ; cylinder (10 bits)
+        ldi     r11, #16
+        mul     r10, r10, r11
+        add     r10, r10, r7            ; * heads + head
+        ldi     r11, #63
+        mul     r10, r10, r11
+        sub     r12, r12, #1
+        add     r10, r10, r12           ; * spt + sector-1
+        cmp     r0, r0                  ; ZF = 1
+        ret
+icl_bad:
+        ldi     r11, #1
+        cmp     r11, r0                 ; ZF = 0
+        ret
+
 ;----------------------------------------------------------------------------;
 int_13_format_stub:
         ldi     r3, #0x0C               ; write fault / unsupported
@@ -876,6 +963,8 @@ ata_read_sector:
         mov     r21, r6                 ; current LBA
         mov     r22, r8                 ; remaining count
         mov     r23, r9                 ; buffer pointer
+        cmp     r22, r0                 ; count 0 would underflow the loop
+        beq     ata_rs_bad_count
 
 ata_rs_loop:
         call    ide_select              ; sets up Drive/Head + LBA regs (r20, r21)
@@ -931,6 +1020,9 @@ ata_rs_data:
         pop     r1
         ret
 
+ata_rs_bad_count:
+        ldi     r5, #0x01               ; invalid parameter
+        bra     ata_rs_err_store
 ata_rs_error:
         ldi     r11, #IDE_ERR
         add     r10, r14, r11
@@ -956,7 +1048,7 @@ ata_rs_err_store:
 ;
 ; Input:  r5=drive, r6=LBA_lo, r7=LBA_hi (ignored), r8=count, r9=source buf
 ; Output: r5=0 success / IDE error byte on failure
-; Clobbers: r10, r11, r20–r23
+; Clobbers: r10, r11, r12, r20–r23
 ;----------------------------------------------------------------------------;
 ata_write_sector:
         push    r1
@@ -969,6 +1061,8 @@ ata_write_sector:
         mov     r21, r6
         mov     r22, r8
         mov     r23, r9
+        cmp     r22, r0                 ; count 0 would underflow the loop
+        beq     ata_ws_bad_count
 
 ata_ws_loop:
         call    ide_select
@@ -984,6 +1078,9 @@ ata_ws_loop:
         add     r10, r14, r11
 ata_ws_drq_poll:
         ld.8    r11, [r10]
+        and     r12, r11, #IDE_ERR_BIT  ; drive refused (read-only / absent)
+        cmp     r12, r0
+        bne     ata_ws_error
         and     r11, r11, #IDE_DRQ
         cmp     r11, r0
         beq     ata_ws_drq_poll
@@ -1026,6 +1123,9 @@ ata_ws_data:
         pop     r1
         ret
 
+ata_ws_bad_count:
+        ldi     r5, #0x01
+        bra     ata_ws_err_store
 ata_ws_error:
         ldi     r11, #IDE_ERR
         add     r10, r14, r11

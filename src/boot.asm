@@ -21,6 +21,7 @@
 ; Output: POST_ROM_CNT updated with count of ROMs found.
 ; VRAM log row (r13 left from post.asm POST_OPT_ROM block) updated per ROM.
 ;----------------------------------------------------------------------------;
+        align   5               ; bundle boundary (code after data)
 optrom_scan:
         push    r1
         push    r28                     ; save VRAM row pointer

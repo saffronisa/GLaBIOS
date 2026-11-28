@@ -23,12 +23,109 @@
 ;----------------------------------------------------------------------------;
 
 ;----------------------------------------------------------------------------;
-; INT 10h — Video Services Dispatcher
+; INT_10_PROC — INT 10h video services, BIOS INT ABI (x86 register shadow)
 ;----------------------------------------------------------------------------;
-; Entry from bios_services.asm syscall dispatch (SYSCALL 0x10) or direct call.
-; Dispatches on r5 (sub-function 0x00–0x0F).
+; in:  r3 = EAX (AH = function, AL = arg), r4 = EBX, r5 = ECX, r6 = EDX
+; out: r3–r6 per IBM INT 10h (AH=03h → CX/DX, 08h → AX, 0Fh → AX/BH);
+;      registers a function does not return are passed back unchanged.
+; Preserves everything except r3–r6 and the scratch registers r10–r12.
+; r14 = PLATFORM_BASE on entry.
 ;----------------------------------------------------------------------------;
+        align   5               ; bundle boundary (code after data)
 INT_10_PROC:
+        push    r1
+        push    r7
+        push    r8
+        push    r9
+        push    r13
+        push    r20
+        push    r21
+        push    r22
+        push    r23
+        push    r24
+        push    r25
+        push    r26
+        push    r27
+        mov     r20, r3                     ; EAX
+        mov     r21, r4                     ; EBX
+        mov     r22, r5                     ; ECX
+        mov     r23, r6                     ; EDX
+        ; unpack into the core layout: r5=AH r6=AL r7=BX r8=CX r9=DX
+        shr     r5, r3, #8
+        and     r5, r5, #0xFF
+        and     r6, r3, #0xFF
+        and     r7, r4, #0xFFFF
+        and     r8, r22, #0xFFFF
+        and     r9, r23, #0xFFFF
+        call    int10_core
+        ; pack outputs (default: inputs unchanged)
+        shr     r10, r20, #8
+        and     r10, r10, #0xFF             ; AH
+        ldi     r11, #0x03
+        cmp     r10, r11
+        beq     i10o_03
+        ldi     r11, #0x08
+        cmp     r10, r11
+        beq     i10o_08
+        ldi     r11, #0x0F
+        cmp     r10, r11
+        beq     i10o_0f
+        mov     r3, r20
+        mov     r4, r21
+        mov     r5, r22
+        mov     r6, r23
+        bra     i10o_done
+i10o_03:                                    ; CX = cursor type, DX = row:col
+        mov     r3, r20
+        mov     r4, r21
+        and     r5, r8, #0xFFFF
+        and     r6, r9, #0xFFFF
+        bra     i10o_done
+i10o_08:                                    ; AX = attr:char
+        ldi     r11, #-65536                ; ~0xFFFF
+        and     r3, r20, r11
+        and     r12, r6, #0xFFFF
+        or      r3, r3, r12
+        mov     r4, r21
+        mov     r5, r22
+        mov     r6, r23
+        bra     i10o_done
+i10o_0f:                                    ; AL = mode, AH = cols, BH = page
+        ldi     r11, #-65536
+        and     r3, r20, r11
+        and     r12, r7, #0xFF
+        shl     r12, r12, #8
+        or      r3, r3, r12
+        and     r12, r6, #0xFF
+        or      r3, r3, r12
+        ldi     r11, #-65281                ; ~0xFF00
+        and     r4, r21, r11
+        and     r12, r8, #0xFF
+        shl     r12, r12, #8
+        or      r4, r4, r12
+        mov     r5, r22
+        mov     r6, r23
+i10o_done:
+        pop     r27
+        pop     r26
+        pop     r25
+        pop     r24
+        pop     r23
+        pop     r22
+        pop     r21
+        pop     r20
+        pop     r13
+        pop     r9
+        pop     r8
+        pop     r7
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; int10_core — internal INT 10h dispatcher
+; in: r5 = AH, r6 = AL, r7 = BX, r8 = CX, r9 = DX (see INT_10_PROC)
+;----------------------------------------------------------------------------;
+int10_core:
         push    r1
         push    r28
         mov     r28, r5                     ; save sub-function
@@ -89,7 +186,16 @@ int10_iret:
 ; On Saffron: only modes 3 (CGA 80x25 col) and 0x40 (VESA) are meaningful.
 ;----------------------------------------------------------------------------;
 int10_0_setmode:
+        ; CGA/MDA modes 0–7 are clamped; VESA modes 0x40–0x43 pass through.
+        and     r10, r6, #0xFC
+        ldi     r11, #0x40
+        cmp     r10, r11
+        beq     i0_vesa
         and     r5, r6, #7                  ; clamp to 0–7
+        bra     i0_have_mode
+i0_vesa:
+        mov     r5, r6
+i0_have_mode:
         push    r5
         call    bios_vid_setmode
         pop     r5
@@ -180,6 +286,8 @@ int10_6_scrollup:
         shr     r22, r9, #8                 ; r22 = bot row
         and     r23, r9, #0xFF              ; r23 = right col
         shr     r7, r7, #8                  ; r7  = fill attr (BH)
+        call    int10_clamp_window
+        bne     int10_6_done                ; ZF=0 → empty window
 
         cmp     r6, r0
         beq     int10_6_blank               ; 0 lines = blank entire window
@@ -306,6 +414,8 @@ int10_7_scrolldn:
         shr     r22, r9, #8
         and     r23, r9, #0xFF
         shr     r7, r7, #8                  ; fill attr
+        call    int10_clamp_window
+        bne     int10_7_done                ; ZF=0 → empty window
 
         cmp     r6, r0
         beq     int10_7_blank
@@ -428,58 +538,22 @@ int10_8_rdchar:
 ; AH = 09h — Write Character and Attribute at Cursor
 ; r6 = char (AL), r7 low = attr (BL), r7 high = page (BH), r8 = count (CX)
 ;----------------------------------------------------------------------------;
-int10_9_wrchar_attr:
+int10_9_wrchar_attr:                        ; r6 = AL char, r7 = BL attr, r8 = CX count
         push    r20
         push    r21
-        push    r22
-
-        call    bios_vid_getpos             ; r5=row, r6(col clobbered below)
-        push    r5                          ; save row
-        mov     r21, r6                     ; r21 = char (from caller r6 before getpos)
-        ; re-fetch char from original args — getpos clobbers r6
-        ; note: r28=subfunc saved; caller's r6 was in r6 before the branch
-        ; We already moved char to r21? No — the issue is getpos uses r6 as output.
-        ; Re-read from BDA col instead.
-        pop     r5                          ; restore row
-        call    bios_vid_getpos             ; r5=row, r6=col
-        mov     r20, r6                     ; r20 = col
-        ; r21 = char (caller's original r6 — we need to save it before getpos)
-        ; This is getting complex; we need char from original arg.
-        ; Simplification: char was in original r6, col is now in r6.
-        ; We compute VRAM address and write inline.
-        ldi     r3, #160
-        mul     r11, r5, r3
-        shl     r3, r20, #1
-        add     r11, r11, r3
-        ldi     r10, #VRAM_BASE
-        add     r11, r11, r10               ; r11 = VRAM cell address
-
-        and     r22, r7, #0xFF              ; attr = BL
-        mov     r21, r28                    ; BUG: r28 = subfunc, not char
-        ; Correct: the char was passed in r6 at INT_10_PROC entry.
-        ; By this point r6 has been overwritten by bios_vid_getpos.
-        ; Solution: save r6 at entry into a saved register.
-        ; For simplicity, write directly using the BDA cursor.
-
-        ; count in r8
-        mov     r3, r8                      ; r3 = count
+        mov     r20, r6                     ; char (saved before getpos clobbers r6)
+        and     r21, r7, #0xFF              ; attr
+        call    int10_cursor_cell           ; r11 = VRAM cell, r3 = count clamped to screen
 i9_loop:
         cmp     r3, r0
         beq     i9_done
-        ; Write char (r21) and attr (r22) without advancing cursor
-        ; We read char from the preserved value
-        ; NOTE: since we can't recover original r6 here, use r9 as char stash
-        ; The calling path should save r6 before calling bios_vid_getpos.
-        ; We patch this by reading char from r9 (caller must put char in r9 too).
-        ; For now write NUL as placeholder; INT_10_PROC entry should save char.
-        st.8    [r11], r9                   ; char (stashed in r9 by caller ABI)
+        st.8    [r11], r20
         add     r11, r11, #1
-        st.8    [r11], r22
+        st.8    [r11], r21
         add     r11, r11, #1
         sub     r3, r3, #1
         bra     i9_loop
 i9_done:
-        pop     r22
         pop     r21
         pop     r20
         bra     int10_iret
@@ -488,16 +562,10 @@ i9_done:
 ; AH = 0Ah — Write Character at Cursor (no attr change)
 ; r6 = char, r8 = count
 ;----------------------------------------------------------------------------;
-int10_a_wrchar:
-        call    bios_vid_getpos
-        ldi     r3, #160
-        mul     r11, r5, r3
-        shl     r3, r6, #1
-        add     r11, r11, r3
-        ldi     r10, #VRAM_BASE
-        add     r11, r11, r10
-        mov     r3, r8                      ; count
-        mov     r20, r9                     ; char in r9 (caller stash)
+int10_a_wrchar:                             ; r6 = AL char, r8 = CX count
+        push    r20
+        mov     r20, r6
+        call    int10_cursor_cell
 ia_loop:
         cmp     r3, r0
         beq     ia_done
@@ -506,7 +574,60 @@ ia_loop:
         sub     r3, r3, #1
         bra     ia_loop
 ia_done:
+        pop     r20
         bra     int10_iret
+
+;----------------------------------------------------------------------------;
+; int10_cursor_cell — VRAM address of the cursor cell, count clamped to screen
+; in:  r8 = CX (count)        out: r11 = cell address, r3 = min(count, cells left)
+; Clobbers: r5, r6, r10, r12
+;----------------------------------------------------------------------------;
+int10_cursor_cell:
+        push    r1
+        call    bios_vid_getpos             ; r5 = row, r6 = col
+        ldi     r10, #80
+        mul     r12, r5, r10
+        add     r12, r12, r6                ; cell index
+        shl     r11, r12, #1
+        ldiu    r10, #VRAM_BASE
+        add     r11, r11, r10
+        ldi     r10, #2000
+        sub     r10, r10, r12               ; cells left on screen
+        and     r3, r8, #0xFFFF
+        cmp     r3, r10
+        bltu    icc_ok
+        mov     r3, r10
+icc_ok:
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; int10_clamp_window — clamp a scroll window to the 80×25 screen
+; in/out: r20 top, r21 left, r22 bottom, r23 right
+; out: ZF=1 → window non-empty; ZF=0 → empty (bottom<top or right<left)
+; Clobbers: r10
+;----------------------------------------------------------------------------;
+int10_clamp_window:
+        ldi     r10, #24
+        cmp     r10, r22
+        bgeu    icw_bot_ok
+        mov     r22, r10
+icw_bot_ok:
+        ldi     r10, #79
+        cmp     r10, r23
+        bgeu    icw_right_ok
+        mov     r23, r10
+icw_right_ok:
+        cmp     r22, r20
+        bltu    icw_empty
+        cmp     r23, r21
+        bltu    icw_empty
+        cmp     r0, r0                      ; ZF = 1
+        ret
+icw_empty:
+        ldi     r10, #1
+        cmp     r10, r0                     ; ZF = 0
+        ret
 
 ;----------------------------------------------------------------------------;
 ; AH = 0Bh — Set Color Palette
@@ -521,8 +642,8 @@ int10_b_palette:
         add     r10, r14, #CGA_COLOR
         ld.8    r11, [r10]
         and     r11, r11, #0xF0
-        and     r6, r6, #0x0F
-        or      r11, r11, r6
+        and     r12, r7, #0x0F              ; BL = colour
+        or      r11, r11, r12
         st.8    [r10], r11
         bra     int10_iret
 int10_b_pal1:
@@ -530,7 +651,8 @@ int10_b_pal1:
         add     r10, r14, #CGA_COLOR
         ld.8    r11, [r10]
         and     r11, r11, #0xDF
-        cmp     r6, r0
+        and     r12, r7, #0xFF              ; BL = palette id
+        cmp     r12, r0
         beq     int10_b_pal1_0
         or      r11, r11, #0x20
 int10_b_pal1_0:
@@ -551,17 +673,13 @@ int10_e_tty:
 ; AH = 0Fh — Get Current Video State
 ; Returns: r6 low = columns (AH), r6 high = video mode (AL), r7 high = page
 ;----------------------------------------------------------------------------;
-int10_f_getmode:
+int10_f_getmode:                            ; out: r6 = mode, r7 = cols, r8 = page
         ldi     r10, #BDA_VID_MODE
-        ld.8    r6, [r10]                   ; mode → AL
+        ld.8    r6, [r10]
         ldi     r10, #BDA_VID_COLS
-        ld.8    r11, [r10]                  ; cols → AH
-        shl     r7, r6, #8
-        or      r7, r7, r11
+        ld.8    r7, [r10]
         ldi     r10, #BDA_VID_PAGE
-        ld.8    r11, [r10]
-        shl     r11, r11, #8
-        ; page in AH position of return value (BH in 8088 ABI)
+        ld.8    r8, [r10]
         bra     int10_iret
 
 ;----------------------------------------------------------------------------;
@@ -619,7 +737,7 @@ bvi_crtc_done:
 
         ; update BDA video fields
         ldi     r10, #BDA_VID_MODE
-        ldi     r11, #VID_CGA80
+        ldi     r11, #VID_MODE_TEXT80
         st.8    [r10], r11
 
         ldi     r10, #BDA_VID_COLS
@@ -664,6 +782,7 @@ crtc_80x25_tab:
 ; Copies rows 1–24 → rows 0–23, fills row 24 with space + BDA attr.
 ; Clobbers: r6, r10, r11, r12
 ;----------------------------------------------------------------------------;
+        align   5               ; bundle boundary (code after data)
 bios_vid_scroll:
         ldi     r10, #VRAM_BASE
         ldi     r11, #(VRAM_BASE + 160)     ; src = row 1
@@ -697,6 +816,17 @@ bvs_fill:
 ; Clobbers: r3, r10, r11
 ;----------------------------------------------------------------------------;
 bios_vid_setpos:
+        ; clamp to the 80×25 screen (row ≤ 24, col ≤ 79)
+        ldi     r10, #25
+        cmp     r5, r10
+        bltu    bvsp_row_ok
+        ldi     r5, #24
+bvsp_row_ok:
+        ldi     r10, #80
+        cmp     r6, r10
+        bltu    bvsp_col_ok
+        ldi     r6, #79
+bvsp_col_ok:
         ldi     r10, #BDA_VID_ROW
         st.8    [r10], r5
         add     r10, r10, #1

@@ -85,6 +85,7 @@ BAS_FRM_FOR     equ     0x02
 ;----------------------------------------------------------------------------;
 ; bas_entry — ROM BASIC main entry point
 ;----------------------------------------------------------------------------;
+        align   5               ; bundle boundary (code after data)
 bas_entry:
         push    r1
 
@@ -336,6 +337,7 @@ bas_kw_table:
 ; Input: BAS_IBUF starts with decimal digits followed by token stream
 ; If line number already exists, replace it. If line body is empty, delete it.
 ;----------------------------------------------------------------------------;
+        align   5               ; bundle boundary (code after data)
 bas_store_line:
         push    r1
         push    r28
@@ -1500,7 +1502,7 @@ bas_error:
         ; (destructive return: blow away all nested call frames)
         pop     r1
         ; longjmp equivalent: restore r2 (sp) and jump
-        ldi     r2, #0x7FFC
+        ldi     r2, #STACK_TOP
         bra     bas_immediate
         ; never returns
 

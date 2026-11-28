@@ -37,6 +37,7 @@
 ;
 ; Clobbers: r10, r11, r12
 ;----------------------------------------------------------------------------;
+        align   5               ; bundle boundary (code after data)
 post_detect_com:
         ; --- [37] write COM default timeouts (COM1–COM4) -------------------
         ldiu    r10, #BDA_COM_TIME
@@ -92,6 +93,38 @@ pdc_no_uart:
 ; r14 = PLATFORM_BASE must be valid on entry.
 ;----------------------------------------------------------------------------;
 INT_14_PROC:
+        ; BIOS INT ABI: r3 = EAX (AH = function, AL = char/params), r6 = EDX
+        ; (DX = port).  Out: AH = line status, AL = char / modem status.
+        ; Preserves everything except r3 and r10–r12.
+        push    r1
+        push    r4
+        push    r5
+        push    r6
+        push    r13
+        push    r20
+        mov     r20, r3
+        shr     r4, r3, #8
+        and     r4, r4, #0xFF           ; AH
+        and     r5, r3, #0xFF           ; AL
+        and     r6, r6, #0xFFFF         ; DX
+        call    int14_core              ; r6 = AH (line status), r5 = AL
+        ldi     r11, #-65536
+        and     r3, r20, r11
+        and     r12, r6, #0xFF
+        shl     r12, r12, #8
+        or      r3, r3, r12
+        and     r12, r5, #0xFF
+        or      r3, r3, r12
+        pop     r20
+        pop     r13
+        pop     r6
+        pop     r5
+        pop     r4
+        pop     r1
+        ret
+
+; int14_core — in: r4 = AH, r5 = AL, r6 = DX;  out: r6 = AH, r5 = AL
+int14_core:
         push    r1
         push    r15
         push    r16
@@ -101,10 +134,10 @@ INT_14_PROC:
         mov     r16, r5                 ; r16 = AL (char / params)
         mov     r17, r6                 ; r17 = port index (DX)
 
-        ; only COM1 (index 0) has hardware on Saffron
-        ldi     r10, #3
-        cmp     r10, r17
-        blt     int14_exit              ; port index > 3 — undefined
+        ; only COM1 (index 0) has hardware on Saffron; other ports are absent:
+        ; status/init report 0, read/write report a timeout (AH bit 7).
+        cmp     r17, r0
+        bne     int14_no_port
 
         ; confirm BDA_COM1 was populated (port detected during POST)
         ldiu    r10, #BDA_COM1
@@ -241,6 +274,14 @@ int14_read_timeout:
         ldi     r5, #0
         bra     int14_done
 
+int14_no_port:
+        ldi     r5, #0
+        ldi     r6, #0
+        sub     r10, r15, #1
+        ldi     r11, #2
+        cmp     r10, r11
+        bgeu    int14_done              ; AH=0 init / AH=3 status → 0
+        ldi     r6, #0x80               ; AH=1/2 → timeout
 int14_done:
 int14_exit:
         pop     r17
@@ -294,7 +335,12 @@ ibs_no_dr:
 ; Clobbers: r10, r11
 ;----------------------------------------------------------------------------;
 bios_ser_putchar:
-        ret
+        ; No UART detected at POST (BDA_COM1 == 0): drop the byte.  Spinning on
+        ; THRE would hang forever, since an absent UART's LSR reads 0.
+        ldiu    r10, #BDA_COM1
+        ld.64   r11, [r10]
+        cmp     r11, r0
+        beq     bspc_absent
         ldi     r10, #UART_STAT
         add     r10, r14, r10
 bspc_wait:
@@ -305,6 +351,7 @@ bspc_wait:
         ldi     r10, #UART_DATA
         add     r10, r14, r10
         st.8    [r10], r5
+bspc_absent:
         ret
 
 ;----------------------------------------------------------------------------;
@@ -337,7 +384,11 @@ bsps_done:
 ; Clobbers: r10, r11
 ;----------------------------------------------------------------------------;
 bios_ser_getchar:
-        ret
+        ; No UART: return 0 instead of blocking forever.
+        ldiu    r10, #BDA_COM1
+        ld.64   r11, [r10]
+        cmp     r11, r0
+        beq     bsgc_absent
         ldi     r10, #UART_STAT
         add     r10, r14, r10
 bsgc_wait:
@@ -348,6 +399,9 @@ bsgc_wait:
         ldi     r10, #UART_DATA
         add     r10, r14, r10
         ld.8    r5, [r10]
+        ret
+bsgc_absent:
+        ldi     r5, #0
         ret
 
 ;----------------------------------------------------------------------------;
