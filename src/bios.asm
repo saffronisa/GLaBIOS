@@ -380,6 +380,16 @@ PG_MAX_PAGES    equ     0xF0        ; RAM below the MMIO window (0x00F0_0000)
 MMU_L1_PA       equ     0x000040F0  ; u64: L1 table PA (0 = MMU off)
 PG_NPAGES       equ     0x000040F8  ; u16: pages of RAM managed
 PG_MAP          equ     0x00004100  ; PG_MAX_PAGES bytes: 0 free, 1 in use
+X86_GPAGES      equ     0x00004200  ; 17 x u32: Saffron PA backing each x86 guest page
+X86_GUEST_READY equ     0x00004248  ; u8: 1 once the guest page list is set up
+FDC_BOUNCE      equ     0x00004600  ; 512 B physical DMA bounce buffer (floppy)
+X86_WINDOW_HI   equ     0x001000    ; X86_WINDOW = 0x10_0000_0000 (bits 47:24, for ldiuh)
+X86_WINDOW_L1IX equ     0x80        ; L1 index of X86_WINDOW (VA >> 29)
+X86_GUEST_PAGES equ     17          ; guest 0x00000-0x10FFFF
+X86_GUEST_MEM_KB equ    636         ; guest BDA memory size (INT 12h)
+X86ACCEL_GPAGE_IDX equ  0x50        ; x86accel page-list registers (x86accel.md 13)
+X86ACCEL_GPAGE_PA  equ  0x54
+X86ACCEL_GMAP_CTL  equ  0x58
 PTE_V           equ     0x01
 PTE_RWX         equ     0x0F        ; V | R | W | X
 PTE_RW          equ     0x07        ; V | R | W

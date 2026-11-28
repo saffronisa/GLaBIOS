@@ -1737,7 +1737,7 @@ fdc_read_sector:
         mov     r21, r6                 ; track
         mov     r22, r7                 ; head
         mov     r23, r8                 ; sector
-        mov     r24, r9                 ; buffer
+        mov     r24, r9                 ; buffer (kept until the copy below)
 
         ; ── motor on + recalibrate ────────────────────────────────────────────
         mov     r5, r20
@@ -1749,7 +1749,9 @@ fdc_read_sector:
         bne     fdc_rs_error
 
         ; ── DMA setup for READ (FDC→RAM) ─────────────────────────────────────
-        mov     r9, r24
+        ; DMA always goes to the physical bounce buffer: the caller's buffer may
+        ; be a virtual address (x86 guest window), which the 8237 cannot follow.
+        ldiu    r9, #FDC_BOUNCE
         ldi     r10, #DMA2_MODE_READ
         call    fdc_dma_setup
 
@@ -1789,6 +1791,13 @@ fdc_read_sector:
 
         ; ── wait for command completion IRQ 6 ────────────────────────────────
         call    fdc_wait_irq
+
+        ; ── bounce buffer → caller's buffer (CPU stores go through the MMU) ──
+        ; Done now, while r24 still holds the buffer (it is reused for ST1
+        ; below).  On an error the buffer contents are undefined anyway.
+        ldiu    r10, #FDC_BOUNCE
+        mov     r11, r24
+        call    fdc_copy_sector
 
         ; ── read 7 result bytes (ST0, ST1, ST2, C, H, R, N) ─────────────────
         call    fdc_fifo_read           ; ST0
@@ -1859,8 +1868,11 @@ fdc_write_sector:
         cmp     r5, r0
         bne     fdc_ws_error
 
-        ; DMA setup for WRITE (RAM→FDC)
-        mov     r9, r24
+        ; DMA setup for WRITE (RAM→FDC), from the physical bounce buffer
+        mov     r10, r24
+        ldiu    r11, #FDC_BOUNCE
+        call    fdc_copy_sector
+        ldiu    r9, #FDC_BOUNCE
         ldi     r10, #DMA2_MODE_WRITE
         call    fdc_dma_setup
 
@@ -1927,6 +1939,25 @@ fdc_ws_done:
         pop     r21
         pop     r20
         pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; fdc_copy_sector — copy 512 bytes (r10 = source, r11 = destination)
+;----------------------------------------------------------------------------;
+; Either side may be unaligned or virtual.  Clobbers: r10–r12
+;----------------------------------------------------------------------------;
+fdc_copy_sector:
+        push    r13
+        ldi     r13, #512
+        add     r13, r13, r10           ; source end
+fcs_loop:
+        ld.64   r12, [r10]
+        st.64   [r11], r12
+        add     r10, r10, #8
+        add     r11, r11, #8
+        cmp     r10, r13
+        blt     fcs_loop
+        pop     r13
         ret
 
 ;----------------------------------------------------------------------------;

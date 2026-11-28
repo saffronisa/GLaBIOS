@@ -4,8 +4,9 @@
 ;
 ; Pages are 64 KiB.  The allocator manages RAM below the MMIO window
 ; (0x00F0_0000), one byte per page at PG_MAP (0 = free, 1 = in use).
-; Reserved forever: page 0 (BIOS scratch/BDA/stack), 0x0A–0x10 (video
-; aperture, option-ROM space, BIOS ROM up to 0x10FFFF).
+; Allocatable: expansion RAM only (pages 0x11 .. RAM end).  Conventional
+; memory (pages 0x00–0x09), the video aperture, option-ROM space and the BIOS
+; ROM (up to 0x10FFFF) are never handed out.
 ;
 ; BIOS address space (ASID 0): identity map of 0x0000_0000–0x00FF_FFFF
 ; (RAM/ROM R W X; MMIO window R W NC).  One L1 and one L2 table.
@@ -45,16 +46,9 @@ pgi_fill:
         cmp     r12, r10
         blt     pgi_fill
 
-        ; free pages 0x01–0x09 (conventional RAM above the BIOS scratch page)
-        ldi     r12, #0x01
-pgi_free_low:
-        ldiu    r10, #PG_MAP
-        add     r10, r10, r12
-        st.8    [r10], r0
-        add     r12, r12, #1
-        ldi     r10, #0x0A
-        cmp     r12, r10
-        blt     pgi_free_low
+        ; Conventional pages 0x01–0x09 are never handed out: real-mode code
+        ; (BASIC, boot sectors, option ROMs, test harnesses) assumes it owns
+        ; conventional memory.  Only expansion RAM is allocatable.
 
         ; free pages 0x11 .. npages-1 (expansion RAM above the BIOS ROM)
         ldi     r12, #0x11
@@ -194,5 +188,148 @@ mmus_flags_ok:
 mmus_done:
         pop     r14
         pop     r13
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; x86_guest_setup — give the x86 guest its own pages (docs/x86accel.md §13)
+;----------------------------------------------------------------------------;
+; First call: allocate a page for each guest page 0x00–0x09 and 0x10, back
+; 0x0A–0x0B with the CGA VRAM aperture, leave 0x0C–0x0F unmapped; map them at
+; X86_WINDOW in the BIOS address space and hand the list to x86accel
+; (page-list mode).  Every call: (re)initialise the guest BDA from the BIOS
+; BDA, with the memory size word at 636 KiB (keeps DOS off the INT stubs at
+; guest 0x9F000).
+; Out: r5 = 0 → page-list mode active; non-zero → no MMU / out of pages
+;      (the caller keeps using legacy copy mode).
+; Clobbers: r5, r10–r12
+;----------------------------------------------------------------------------;
+x86_guest_setup:
+        push    r1
+        push    r15
+        push    r16
+        push    r17
+        push    r18
+        ldiu    r10, #MMU_L1_PA
+        ld.64   r15, [r10]              ; r15 = L1 table
+        cmp     r15, r0
+        beq     xgs_fail                ; MMU off: legacy mode
+        ldiu    r10, #X86_GUEST_READY
+        ld.8    r11, [r10]
+        cmp     r11, r0
+        bne     xgs_bda                 ; already set up
+
+        call    page_alloc              ; L2 table for X86_WINDOW
+        cmp     r5, r0
+        beq     xgs_fail
+        mov     r16, r5                 ; r16 = window L2
+        or      r11, r16, #PTE_V
+        ldi     r10, #(X86_WINDOW_L1IX * 8)
+        add     r10, r10, r15
+        st.64   [r10], r11              ; L1[window] = L2 | V
+
+        ldiu    r10, #(X86ACCEL_BASE + X86ACCEL_GMAP_CTL)
+        ldi     r11, #2
+        st.32   [r10], r11              ; CLEAR the card's page list
+
+        ldi     r17, #0                 ; guest page index
+xgs_page:
+        ldi     r10, #0x0A
+        cmp     r17, r10
+        blt     xgs_alloc
+        ldi     r10, #0x0C
+        cmp     r17, r10
+        blt     xgs_vram                ; 0x0A–0x0B: CGA VRAM
+        ldi     r10, #0x10
+        cmp     r17, r10
+        blt     xgs_unmapped            ; 0x0C–0x0F: ROM space, left empty
+xgs_alloc:
+        call    page_alloc
+        cmp     r5, r0
+        beq     xgs_fail
+        mov     r18, r5
+        bra     xgs_map
+xgs_vram:
+        shl     r18, r17, #16
+xgs_map:
+        ; window PTE: L2w[i] = PA | V R W
+        or      r11, r18, #PTE_RW
+        shl     r10, r17, #3
+        add     r10, r10, r16
+        st.64   [r10], r11
+        bra     xgs_record
+xgs_unmapped:
+        ldiu    r18, #0xFFFFFF
+        ldiuh   r18, #0x0000FF          ; 0xFFFF_FFFF = unmapped
+xgs_record:
+        shl     r10, r17, #2
+        ldiu    r11, #X86_GPAGES
+        add     r10, r10, r11
+        st.32   [r10], r18
+        ldiu    r10, #(X86ACCEL_BASE + X86ACCEL_GPAGE_IDX)
+        st.32   [r10], r17
+        ldiu    r10, #(X86ACCEL_BASE + X86ACCEL_GPAGE_PA)
+        st.32   [r10], r18
+        add     r17, r17, #1
+        ldi     r10, #X86_GUEST_PAGES
+        cmp     r17, r10
+        blt     xgs_page
+
+        ldiu    r10, #(X86ACCEL_BASE + X86ACCEL_GMAP_CTL)
+        ldi     r11, #1
+        st.32   [r10], r11              ; page-list mode on
+        tlbi    r0                      ; new window mappings
+        ldiu    r10, #X86_GUEST_READY
+        ldi     r11, #1
+        st.8    [r10], r11
+
+xgs_bda:
+        ; guest BDA = BIOS BDA (0x400–0x4FF), memory size 636 KiB
+        ldiu    r10, #BDA_BASE
+        ldiu    r11, #BDA_BASE
+        ldiuh   r11, #X86_WINDOW_HI     ; r11 = X86_WINDOW + 0x400
+        ldi     r12, #256
+        add     r12, r12, r10
+xgs_bda_copy:
+        ld.64   r5, [r10]
+        st.64   [r11], r5
+        add     r10, r10, #8
+        add     r11, r11, #8
+        cmp     r10, r12
+        blt     xgs_bda_copy
+        ldiu    r10, #BDA_MEM_SZ_KB
+        ldiuh   r10, #X86_WINDOW_HI
+        ldi     r11, #X86_GUEST_MEM_KB
+        st.16   [r10], r11
+        ldi     r5, #0
+        bra     xgs_done
+xgs_fail:
+        ldi     r5, #1
+xgs_done:
+        pop     r18
+        pop     r17
+        pop     r16
+        pop     r15
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; x86_guest_load_boot — copy the 512-byte boot sector at MBR_PHYS into the guest
+;----------------------------------------------------------------------------;
+; Page-list mode only (X86_GUEST_READY): guest 0x7C00 = X86_WINDOW + 0x7C00.
+; Legacy mode needs nothing (the card copies Saffron RAM from address 0).
+; Clobbers: r10–r12
+;----------------------------------------------------------------------------;
+x86_guest_load_boot:
+        push    r1
+        ldiu    r10, #X86_GUEST_READY
+        ld.8    r11, [r10]
+        cmp     r11, r0
+        beq     xglb_done
+        ldiu    r10, #MBR_PHYS
+        ldiu    r11, #MBR_PHYS
+        ldiuh   r11, #X86_WINDOW_HI
+        call    fdc_copy_sector
+xglb_done:
         pop     r1
         ret

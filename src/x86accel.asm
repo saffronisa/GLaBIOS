@@ -244,6 +244,15 @@ x86accel_bios_dispatch:
         ld.32   r7, [r21 + 0x28]
         ld.32   r8, [r21 + 0x2C]
         ld.32   r9, [r21 + 0x40]
+        ; page-list mode: guest memory is at X86_WINDOW in our address space
+        ldiu    r10, #X86_GUEST_READY
+        ld.8    r11, [r10]
+        cmp     r11, r0
+        beq     xbd_es_ok
+        ldiu    r10, #0
+        ldiuh   r10, #X86_WINDOW_HI
+        add     r9, r9, r10             ; r9 = X86_WINDOW + ES base
+xbd_es_ok:
 
         ldi     r12, #0x10
         cmp     r20, r12
@@ -287,6 +296,12 @@ xbd_int11:
 xbd_int12:
         ldiu    r10, #BDA_MEM_SZ_KB
 xbd_ld_ax:
+        ldiu    r11, #X86_GUEST_READY   ; page-list mode: the guest's own BDA
+        ld.8    r11, [r11]
+        cmp     r11, r0
+        beq     xbd_ld_ax_go
+        ldiuh   r10, #X86_WINDOW_HI
+xbd_ld_ax_go:
         ld.16   r11, [r10]
         ldi     r12, #-65536            ; keep EAX[31:16]
         and     r3, r3, r12
@@ -411,6 +426,10 @@ x86_ibm_boot_hdd:
         cmp     r11, r12
         bne     xib_no_mbr
 
+        ; own guest pages (page-list mode) + boot sector into guest 0x7C00
+        call    x86_guest_setup         ; r5 != 0 → legacy copy mode
+        call    x86_guest_load_boot
+
         ; build IBM hard-disk MBR context: DL = 0x80 | drive
         or      r20, r20, #0x80
         call    x86_ibm_ctx_init        ; uses r20 as DL
@@ -469,6 +488,10 @@ x86_ibm_boot_fdd:
         ldi     r12, #0xAA
         cmp     r11, r12
         bne     xifdd_no_boot
+
+        ; own guest pages (page-list mode) + boot sector into guest 0x7C00
+        call    x86_guest_setup         ; r5 != 0 → legacy copy mode
+        call    x86_guest_load_boot
 
         ; build IBM floppy MBR context: DL = drive (0x00 or 0x01)
         ; (IBM convention: DL=0 for drive A:, DL=1 for drive B:)
