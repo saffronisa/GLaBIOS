@@ -484,6 +484,10 @@ x86_ibm_boot_hdd:
         cmp     r11, r12
         bne     xib_no_mbr
 
+        ; clean screen for the guest: blank, attribute 07h, cursor at (0, 0)
+        ldi     r7, #0x07
+        call    bios_vid_cls
+
         ; own guest pages (page-list mode) + boot sector into guest 0x7C00
         call    x86_guest_setup         ; r5 != 0 → legacy copy mode
         call    x86_guest_load_boot
@@ -546,6 +550,10 @@ x86_ibm_boot_fdd:
         ldi     r12, #0xAA
         cmp     r11, r12
         bne     xifdd_no_boot
+
+        ; clean screen for the guest: blank, attribute 07h, cursor at (0, 0)
+        ldi     r7, #0x07
+        call    bios_vid_cls
 
         ; own guest pages (page-list mode) + boot sector into guest 0x7C00
         call    x86_guest_setup         ; r5 != 0 → legacy copy mode

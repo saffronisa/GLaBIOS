@@ -1470,10 +1470,6 @@ dsm_input:
         cmp     r5, r11
         beq     dsm_esc
 
-        ldi     r11, #PS2_KEY_I
-        cmp     r5, r11
-        beq     dsm_ibm_boot
-
         bra     dsm_input
 
 dsm_up:
@@ -1517,61 +1513,6 @@ dsm_esc:
         ldi     r5, #0xFF
         pop     r1
         ret
-
-;----------------------------------------------------------------------------;
-; dsm_ibm_boot — 'I' key: IBM/Intel-style x86 MBR boot for selected entry
-;----------------------------------------------------------------------------;
-dsm_ibm_boot:
-        ; BASIC slot can't be IBM-booted
-        cmp     r24, r25
-        beq     dsm_input
-
-        ldi     r18, #BOOT_ENT_SIZE
-        mul     r19, r24, r18
-        ldiu    r20, #BOOT_ENT_BASE
-        add     r20, r20, r19
-        ld.8    r21, [r20]              ; entry type
-        add     r20, r20, #1
-        ld.8    r22, [r20]              ; device index
-
-        ldi     r18, #BOOT_TYPE_MBR
-        cmp     r21, r18
-        beq     dsm_ibm_do_boot
-        ldi     r18, #BOOT_TYPE_GPT
-        cmp     r21, r18
-        beq     dsm_ibm_do_boot
-        bra     dsm_input
-
-dsm_ibm_do_boot:
-        ldiu    r13, #(VRAM_BASE + 24*160)
-        ldi     r7, #ATTR_VAL1
-        ldiu    r5, #str_ibm_boot
-        call    print_str
-
-        push    r24
-        push    r25
-        mov     r5, r22
-        push    r1
-        call    x86_ibm_boot_hdd
-        pop     r1
-        pop     r25
-        pop     r24
-
-        ldiu    r13, #(VRAM_BASE + 24*160)
-        ldi     r7, #ATTR_ERR
-
-        ldi     r18, #0xFF
-        cmp     r5, r18
-        beq     dsm_ibm_nomatch
-
-        ldiu    r5, #str_ibm_fault
-        call    print_str
-        bra     dsm_input
-
-dsm_ibm_nomatch:
-        ldiu    r5, #str_ibm_no_mbr
-        call    print_str
-        bra     dsm_input
 
 ;----------------------------------------------------------------------------;
 ; draw_menu_entry — render one boot menu row (Win 9x style)
@@ -1748,7 +1689,7 @@ str_menu_title:
         asciiz  "  Saffron GLaBIOS 2026.6.2 -- Select boot device"
 
 str_menu_help:
-        asciiz  "  Up/Down: navigate   Enter: boot   I: IBM/x86 MBR boot   Esc: ROM BASIC"
+        asciiz  "  Up/Down: navigate   Enter: boot   Esc: ROM BASIC"
 
 str_boot_mbr:   asciiz  "HDD - MBR  drive "
 str_boot_gpt:   asciiz  "HDD - GPT  drive "

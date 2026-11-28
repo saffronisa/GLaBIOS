@@ -157,7 +157,6 @@ ATTR_SEL        equ     0x70        ; black on white — boot menu selection bar
 ;----------------------------------------------------------------------------;
 PS2_KEY_Y       equ     0x15        ; 'Y' key make code (Set 1)
 PS2_KEY_N       equ     0x31        ; 'N' key make code (Set 1)
-PS2_KEY_I       equ     0x17        ; 'I' key make code (Set 1) — IBM/Intel boot
 PS2_KEY_ENTER   equ     0x1C        ; Enter
 PS2_KEY_ESC     equ     0x01        ; Escape
 PS2_KEY_UP      equ     0x48        ; ↑ up arrow
