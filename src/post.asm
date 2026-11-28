@@ -142,7 +142,9 @@ INIT_VIDEO:
         st.8    [r10], r11
         ldi     r10, #RTC_DATA
         add     r10, r14, r10
-        ldi     r11, #0x40              ; PIE=1 (periodic interrupt enable)
+        ; Register B is written whole: keep bit1 (24-hour mode) and DM=0 (BCD),
+        ; or INT 1Ah returns 12-hour hours with the PM flag in bit 7.
+        ldi     r11, #0x42              ; PIE=1, 24/12=1 (24-hour), DM=0 (BCD)
         st.8    [r10], r11
 
 ;----------------------------------------------------------------------------;
