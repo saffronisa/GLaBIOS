@@ -222,7 +222,8 @@ xaib_handle_int:
 ; calls INT_xx_PROC, then writes EAX–EDI back and patches guest EFLAGS.CF/ZF
 ; from the Saffron FLAGS the handler returned.
 ;
-; Supported vectors: 10h video, 13h disk, 14h serial, 16h keyboard, 1Ah time.
+; Supported vectors: 10h video, 11h equipment, 12h memory size, 13h disk,
+; 14h serial, 16h keyboard, 1Ah time.
 ; Others: AH = 86h (function not supported), CF = 1.
 ;
 ; Clobbers: r3–r12
@@ -259,6 +260,12 @@ x86accel_bios_dispatch:
         ldi     r12, #0x1A
         cmp     r20, r12
         beq     xbd_int1a
+        ldi     r12, #0x11
+        cmp     r20, r12
+        beq     xbd_int11
+        ldi     r12, #0x12
+        cmp     r20, r12
+        beq     xbd_int12
 
         ; unsupported vector: AH = 86h, CF = 1
         ldi     r12, #-65281            ; ~0xFF00
@@ -269,6 +276,21 @@ x86accel_bios_dispatch:
         ldiu    r12, #0x4000            ; Saffron CF
         or      r10, r10, r12
         wflags  r10
+        bra     xbd_write_back
+
+; INT 11h (equipment list) / INT 12h (memory size): AX = BDA word.  They have
+; no error return, so the AH=86h fallback would hand DOS a garbage AX (IO.SYS
+; sizes memory with INT 12h and relocates itself to the top).
+xbd_int11:
+        ldiu    r10, #BDA_EQUIP_FLAGS
+        bra     xbd_ld_ax
+xbd_int12:
+        ldiu    r10, #BDA_MEM_SZ_KB
+xbd_ld_ax:
+        ld.16   r11, [r10]
+        ldi     r12, #-65536            ; keep EAX[31:16]
+        and     r3, r3, r12
+        or      r3, r3, r11             ; AX = word (and/or clear CF)
         bra     xbd_write_back
 
 xbd_int10:
