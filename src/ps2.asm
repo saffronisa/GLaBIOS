@@ -87,6 +87,7 @@ PS2_OVERRUN     equ     0xFF
 ; in:  r14 = PLATFORM_BASE   r28 = POST flags
 ; Clobbers: r3, r5, r10, r11, r12
 ;----------------------------------------------------------------------------;
+        align   5               ; bundle boundary (code after data)
 POST_KB_RESET:
         push    r1
 
@@ -970,61 +971,69 @@ meep_delay:
 ; AH > 2: return immediately (not valid in basic keyboard services).
 ;----------------------------------------------------------------------------;
 INT_16_PROC:
+        ; BIOS INT ABI: r3 = EAX (AH = function).  Out: AX per function,
+        ; ZF for AH=01h.  Preserves everything except r3 and r10–r12.
+        ;   AH=00h/10h  wait for key, AX = scan:ascii (removed from buffer)
+        ;   AH=01h/11h  ZF=1 if no key; else ZF=0, AX = scan:ascii (not removed)
+        ;   AH=02h/12h  AL = shift flags (BDA_KB_FLAGS1)
         push    r1
-
-        ; AH is in the high byte of the call argument passed in r4 by convention.
-        ; The Saffron BIOS calling convention for INT 16h emulation passes:
-        ;   r4 = AH (service number)
-        ; Return values placed in r4 (AH:AL word) for the caller.
-        ; ZF for AH=1 is returned via the CPU flags on ret.
-
-        ldi     r10, #2
-        cmp     r4, r10
+        push    r5
+        shr     r10, r3, #8
+        and     r10, r10, #0xEF         ; AH, enhanced 1xh aliases folded onto 0xh
+        cmp     r10, r0
+        beq     int_16_get_key
+        ldi     r11, #1
+        cmp     r10, r11
+        beq     int_16_poll
+        ldi     r11, #2
+        cmp     r10, r11
         beq     int_16_get_flags
-        cmp     r10, r4
-        blt     int_16_done         ; AH > 2: exit
-        cmp     r4, r0
-        beq     int_16_get_key      ; AH = 0
-        ; fall through: AH = 1
+        bra     int_16_done             ; unsupported: registers unchanged
 
-;----------------------------------------------------------------------------;
-; AH = 1 — Get keystroke status (non-blocking peek)
-;----------------------------------------------------------------------------;
-int_16_poll:
-        call    kb_buf_peek         ; r5 = word, ZF=1 if empty
-        ; ZF is already set correctly by kb_buf_peek
-        beq     int_16_done         ; ZF=1: nothing pending, ZF conveyed to caller
-        ; ZF=0: key available
-        mov     r4, r5              ; r4 = scan:ascii for caller
-        bra     int_16_done
-
-;----------------------------------------------------------------------------;
-; AH = 0 — Wait for keystroke and read (blocking, removes from buffer)
-;----------------------------------------------------------------------------;
 int_16_get_key:
 ikbg_wait:
-        call    kb_buf_get          ; r5 = word, ZF=1 if empty
-        bne     ikbg_got            ; key in buffer → done
-        ; Buffer empty: HLT to yield until the next IRQ wakes us.
-        ; Placing hlt inside the loop avoids the missed-wakeup race where
-        ; the IRQ fires between the empty-check and hlt outside the loop.
+        call    kb_buf_get              ; r5 = word, ZF=1 if empty
+        bne     ikbg_got
         if      KB_HLT_WAIT == 1
-        hlt
+        hlt                             ; idle until the keyboard IRQ (IE must be 1)
         endif
         bra     ikbg_wait
 ikbg_got:
-        mov     r4, r5              ; r4 = scan:ascii
+        call    int_16_set_ax
         bra     int_16_done
 
-;----------------------------------------------------------------------------;
-; AH = 2 — Get shift state
-;----------------------------------------------------------------------------;
+int_16_poll:
+        call    kb_buf_peek             ; r5 = word, ZF=1 if empty
+        beq     i16_poll_empty
+        call    int_16_set_ax
+        ldi     r12, #1                 ; key available
+        bra     i16_poll_ret
+i16_poll_empty:
+        ldi     r12, #0
+i16_poll_ret:
+        pop     r5
+        pop     r1
+        cmp     r12, r0                 ; ZF = (no key) — last flag-setting op
+        ret
+
 int_16_get_flags:
         ldi     r10, #BDA_KB_FLAGS1
-        ld.8    r4, [r10]           ; AL = FLAGS1
+        ld.8    r11, [r10]
+        ldi     r12, #-256              ; ~0xFF
+        and     r3, r3, r12
+        or      r3, r3, r11             ; AL = FLAGS1
 
 int_16_done:
+        pop     r5
         pop     r1
+        ret
+
+; r3 = (r3 & ~0xFFFF) | (r5 & 0xFFFF)
+int_16_set_ax:
+        ldi     r12, #-65536
+        and     r3, r3, r12
+        and     r11, r5, #0xFFFF
+        or      r3, r3, r11
         ret
 
 ;============================================================================;
@@ -1037,34 +1046,52 @@ int_16_done:
 ; bios_ps2_getkey — blocking read one PS/2 Set 1 make code
 ;----------------------------------------------------------------------------;
 ; Discards break codes (bit 7 set) and 0xE0 extended-key prefixes.
+; Works with interrupts on or off (see bios_ps2_poll).
 ; out: r5 = make code (0x01–0x53 for standard US keys)
 ; Clobbers: r10, r11
 ;----------------------------------------------------------------------------;
 bios_ps2_getkey:
-        add     r10, r14, #PS2_STAT
-bps2gk_poll:
-        ld.8    r11, [r10]
-        and     r11, r11, #1
-        cmp     r11, r0
-        beq     bps2gk_poll
-        add     r10, r14, #PS2_DATA
-        ld.8    r11, [r10]
-        and     r10, r11, #0x80     ; break code?
-        cmp     r10, r0
-        bne     bios_ps2_getkey
-        ldi     r10, #0xE0
-        cmp     r11, r10
-        beq     bios_ps2_getkey     ; discard extended prefix
-        mov     r5, r11
+        push    r1
+bps2gk_wait:
+        call    bios_ps2_poll
+        cmp     r5, r0
+        beq     bps2gk_wait
+        pop     r1
         ret
 
 ;----------------------------------------------------------------------------;
 ; bios_ps2_poll — non-blocking PS/2 read
 ;----------------------------------------------------------------------------;
+; When IE=1 the IRQ1 handler owns the PS/2 port and queues keys in the BDA
+; ring buffer, so read from there (polling the port would race the ISR and
+; lose keys).  When IE=0 (early POST) poll the port directly.
 ; out: r5 = make code (0 if nothing pending, break code, or extended prefix)
 ; Clobbers: r10, r11
 ;----------------------------------------------------------------------------;
 bios_ps2_poll:
+        rflags  r10
+        shr     r10, r10, #30           ; SAFFRON_FLAG_IE = bit 30
+        and     r10, r10, #1
+        cmp     r10, r0
+        beq     bps2p_raw
+
+        ; IRQ-driven: take the next ring-buffer entry (scan:ascii)
+        push    r1
+        push    r12
+        call    kb_buf_get              ; r5 = word, ZF=1 if empty
+        beq     bps2p_buf_empty
+        shr     r5, r5, #8              ; AH = scan code
+        and     r5, r5, #0xFF
+        pop     r12
+        pop     r1
+        ret
+bps2p_buf_empty:
+        ldi     r5, #0
+        pop     r12
+        pop     r1
+        ret
+
+bps2p_raw:
         add     r10, r14, #PS2_STAT
         ld.8    r11, [r10]
         and     r11, r11, #1
@@ -1087,27 +1114,14 @@ bps2p_none:
 ;----------------------------------------------------------------------------;
 ; wait_key_yn — block until Y/Enter (→ r5=1) or N/Esc (→ r5=0) on PS/2
 ;----------------------------------------------------------------------------;
-; Ignores break codes and 0xE0 prefixes.
+; Ignores break codes and 0xE0 prefixes.  Works with interrupts on or off.
 ; Clobbers: r10, r11
 ;----------------------------------------------------------------------------;
 wait_key_yn:
+        push    r1
 wky_poll:
-        add     r10, r14, #PS2_STAT
-        ld.8    r11, [r10]
-        and     r11, r11, #1
-        cmp     r11, r0
-        beq     wky_poll
-
-        add     r10, r14, #PS2_DATA
-        ld.8    r11, [r10]
-
-        and     r10, r11, #0x80
-        cmp     r10, r0
-        bne     wky_poll            ; break code
-
-        ldi     r10, #0xE0
-        cmp     r11, r10
-        beq     wky_poll            ; extended prefix
+        call    bios_ps2_getkey         ; r5 = make code
+        mov     r11, r5
 
         ldi     r10, #PS2_KEY_Y
         cmp     r11, r10
@@ -1122,15 +1136,16 @@ wky_poll:
         ldi     r10, #SC_ESC
         cmp     r11, r10
         beq     wky_no
-
         bra     wky_poll
 
 wky_yes:
         ldi     r5, #1
+        pop     r1
         ret
 
 wky_no:
         ldi     r5, #0
+        pop     r1
         ret
 
 ;----------------------------------------------------------------------------;

@@ -14,6 +14,7 @@
 ;----------------------------------------------------------------------------;
 ; POST Entry Point
 ;----------------------------------------------------------------------------;
+        align   5               ; bundle boundary (code after data)
 POST_CPU_TEST:
 
 ;----------------------------------------------------------------------------;
@@ -209,7 +210,7 @@ base_ram_ok:
 ;----------------------------------------------------------------------------;
 ; [18] Stack setup — set sp to conventional RAM scratch
 ;----------------------------------------------------------------------------;
-        ldi     r2, #0x7FFC             ; stack at top of 32 KB scratch
+        ldi     r2, #STACK_TOP          ; stack at top of 32 KB scratch
         ldi     r3, #0x0000             ; save warm-boot flag offset
         ld.16   r19, [r3]               ; save current warm-boot word
 
@@ -350,7 +351,7 @@ ivt_fill_loop:
         st.16   [r10], r11
         ; video mode
         ldiu    r10, #BDA_VID_MODE
-        ldi     r11, #VID_CGA80
+        ldi     r11, #VID_MODE_TEXT80
         st.8    [r10], r11
         ; COM timeouts
         ldiu    r10, #BDA_COM_TIME
@@ -395,12 +396,15 @@ POST_VIDEO_INIT:
 ; [17] Conventional RAM detect and test (0–640 KB)
 ;----------------------------------------------------------------------------;
 ; Rolling 64-bit pattern test. Counts in KB, stores in POST_RAM_KB and BDA.
+; The sweep starts at BIOS_SCRATCH_END: everything below it (BDA, buffers,
+; x86 context, and the live stack at STACK_TOP) is in use by POST itself, so a
+; destructive pattern test there would corrupt it.  Step [15] covers the first
+; 16 KB; 0x4000–0x7FFF (stack/x86 context) is not pattern-tested.
 ; On failure: 1 short, 3 long beeps
 ;----------------------------------------------------------------------------;
 POST_RAM_TEST:
-        ldiu    r15, #0x4000            ; start above first 16 KB (already done)
-        ldiu    r16, #0xA0000           ; end at 640 KB
-        ldi     r17, #16               ; already have 16 KB from step [15]
+        ldiu    r15, #BIOS_SCRATCH_END
+        ldiu    r16, #RAMTEST_END
         ; 48-bit alternating pattern (ldiu/ldiuh each hold 24 bits)
         ldiu    r11, #0xA5A5A5
         ldiuh   r11, #0xA5A5A5          ; r11 = 0x0000_A5A5_A5A5_A5A5
@@ -409,7 +413,7 @@ ram_test_write:
         add     r15, r15, #8
         cmp     r15, r16
         blt     ram_test_write
-        ldiu    r15, #0x4000
+        ldiu    r15, #BIOS_SCRATCH_END
 ram_test_verify:
         ld.64   r12, [r15]
         cmp     r12, r11
@@ -418,29 +422,15 @@ ram_test_verify:
         cmp     r15, r16
         blt     ram_test_verify
         ; zero the tested region
-        ldiu    r15, #0x4000
-        dmastart r3, r0, r15, #(0xA0000-0x4000)  ; DMA zero 624 KB
+        ldiu    r15, #BIOS_SCRATCH_END
+        dmastart r3, r0, r15, #(RAMTEST_END-BIOS_SCRATCH_END)
         dmawait  r3
         ; count = 640 KB
-        ldi     r17, #640
+        ldi     r17, #(RAMTEST_END/1024)
         bra     ram_test_ok
 ram_test_fail:
-        ; compute how many KB passed (r15 = failing address)
-        ldiu    r16, #0x4000
-        sub     r17, r15, r16           ; bytes above 0x4000
-        ldi     r18, #1024
-        ; r17 = r17 / 1024 (approximate via shift: 1KB = 2^10)
-        ldi     r12, #10
-        ; shift right 10 = divide by 1024
-        ; Saffron has no barrel shift; loop it
-        ldi     r12, #10
-ram_kb_shift:
-        ldi     r19, #1
-        ; logical right shift r17 by 1
-        add     r17, r17, r0            ; nop to copy
-        ; just store what we can: r17 >> 10 not directly available;
-        ; store raw failing address and let POST show last good KB
-        add     r17, r17, #16          ; add base 16 KB
+        ; r15 = failing address → KB of good RAM below it
+        shr     r17, r15, #10
         ldi     r5, #0x13              ; beep: 1 short, 3 long
         call    halt_beep              ; fatal on base RAM failure
 ram_test_ok:

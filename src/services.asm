@@ -13,6 +13,7 @@
 ; Each slot is an absolute 64-bit function pointer.  Callers load the pointer
 ; from the table and use an indirect CALL.
 ;----------------------------------------------------------------------------;
+        align   5               ; bundle boundary (code after data)
 bios_svctbl_init:
         push    r1
         ldiu    r10, #BIOS_SVCTBL
@@ -245,6 +246,14 @@ bios_ivt_init:
         ldiu    r11, #INT_1A_PROC
         st.64   [r10], r11
 
+        ; 0x1B = Ctrl-Break user hook (called, not trapped, by the keyboard
+        ; ISR): default is a plain return so Ctrl-Break is harmless.
+        ldiu    r10, #VECTOR_TABLE
+        ldi     r11, #(0x1B * 8)
+        add     r10, r10, r11
+        ldiu    r11, #int_1b_default
+        st.64   [r10], r11
+
         ; INT 1Ch (timer user chain) → INT_1C_PROC (default = iret stub)
         ldiu    r10, #VECTOR_TABLE
         ldi     r11, #(0x1C * 8)
@@ -441,8 +450,95 @@ INT_1C_PROC:
 ;   Scratch: r10, r11, r12
 ;============================================================================;
 INT_1A_PROC:
+        ; BIOS INT ABI: r3 = EAX (AH = function), r5 = ECX, r6 = EDX.
+        ; Out: AH=00h: AL = midnight flag, CX:DX = ticks; AH=02h/04h: CX, DX =
+        ; BCD time/date; CF = 1 (AH = 86h) for unsupported functions.
+        ; Preserves everything except r3, r5, r6 and r10–r12.
         push    r1
-        push    r10
+        push    r4
+        push    r7
+        push    r8
+        push    r9
+        push    r20
+        push    r21
+        push    r22
+        mov     r20, r3
+        mov     r21, r5
+        mov     r22, r6
+        shr     r3, r20, #8
+        and     r3, r3, #0xFF           ; AH
+        shr     r5, r21, #8
+        and     r5, r5, #0xFF           ; CH
+        and     r6, r21, #0xFF          ; CL
+        shr     r7, r22, #8
+        and     r7, r7, #0xFF           ; DH
+        and     r8, r22, #0xFF          ; DL
+        shr     r4, r20, #8
+        and     r4, r4, #0xFF           ; keep AH for the output step
+        call    int1a_core              ; r3 = AL/AH result, r5–r8, r10 = CF
+        mov     r9, r10
+        ldi     r11, #-65536
+        cmp     r9, r0
+        bne     i1ao_err
+        cmp     r4, r0
+        beq     i1ao_ticks
+        ldi     r10, #2
+        cmp     r4, r10
+        beq     i1ao_cxdx
+        ldi     r10, #4
+        cmp     r4, r10
+        beq     i1ao_cxdx
+        mov     r3, r20                 ; set functions: EAX/ECX/EDX unchanged
+        mov     r5, r21
+        mov     r6, r22
+        bra     i1ao_flags
+i1ao_err:
+        and     r3, r20, r11
+        ldi     r12, #0x8600            ; AH = 86h unsupported, AL = 0
+        or      r3, r3, r12
+        mov     r5, r21
+        mov     r6, r22
+        bra     i1ao_flags
+i1ao_ticks:
+        ldi     r12, #-256
+        and     r10, r20, r12
+        and     r12, r3, #0xFF
+        or      r3, r10, r12            ; AL = midnight flag
+        bra     i1ao_pack
+i1ao_cxdx:
+        mov     r3, r20
+i1ao_pack:
+        and     r12, r21, r11
+        shl     r10, r5, #8
+        or      r10, r10, r6
+        and     r10, r10, #0xFFFF
+        or      r5, r12, r10            ; ECX
+        and     r12, r22, r11
+        shl     r10, r7, #8
+        or      r10, r10, r8
+        and     r10, r10, #0xFFFF
+        or      r6, r12, r10            ; EDX
+i1ao_flags:
+        rflags  r11
+        ldi     r12, #-16385            ; ~(1 << 14)
+        and     r11, r11, r12
+        shl     r12, r9, #14
+        or      r11, r11, r12
+        wflags  r11                     ; CF — last flag-setting instruction
+        pop     r22
+        pop     r21
+        pop     r20
+        pop     r9
+        pop     r8
+        pop     r7
+        pop     r4
+        pop     r1
+        ret
+
+; int1a_core — in: r3 = AH, r5 = CH, r6 = CL, r7 = DH, r8 = DL
+;              out: r3 = result byte, r5–r8, r10 = CF indicator
+int1a_core:
+        push    r1
         push    r11
         push    r12
 
@@ -725,17 +821,16 @@ int1a_ah5:
 int1a_exit_ok:
         pop     r12
         pop     r11
-        pop     r10
         pop     r1
+        ldi     r10, #0                 ; CF = 0
         ret
 
 int1a_exit_err:
         pop     r12
         pop     r11
-        pop     r10
         pop     r1
-        ; CF=1: set flags register bit — for Saffron the caller checks AH
         ldi     r3, #0x86               ; AH = unsupported
+        ldi     r10, #1                 ; CF = 1
         ret
 
 ;----------------------------------------------------------------------------;
@@ -830,12 +925,18 @@ syscall_done:
         iret
 
 ;----------------------------------------------------------------------------;
+; int_1b_default — default Ctrl-Break hook (INT 1Bh): do nothing.
+;----------------------------------------------------------------------------;
+        align   5
+int_1b_default:
+        ret
+
+;----------------------------------------------------------------------------;
 ; fatal_exception — default handler for all unconfigured vectors
 ;----------------------------------------------------------------------------;
 ; Reads trap frame, prints register dump to CGA and UART, halts.
 ;----------------------------------------------------------------------------;
 fatal_exception:
-        iret
         ; do not push — trap frame is already saved at TRAP_FRAME
         ldiu    r14, #PLATFORM_BASE     ; restore PLATFORM_BASE
 

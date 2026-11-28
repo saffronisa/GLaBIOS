@@ -23,6 +23,7 @@
 ; Out: nothing
 ; Clobbers: r10, r11
 ;----------------------------------------------------------------------------;
+        align   5               ; bundle boundary (code after data)
 x86accel_reset:
         ldiu    r10, #X86ACCEL_BASE
         ldi     r11, #X86ACCEL_CTL_RESET
@@ -216,123 +217,96 @@ xaib_handle_int:
 ;       x86accel_bios_dispatch — service one x86 INT from the MMIO register file
 ;============================================================================;
 ; Called with r11 = INT vector number (0x00–0xFF).
-; Reads guest registers from MMIO, translates to Saffron INT_*_PROC ABI,
-; calls the handler, writes results back.
+; Copies the guest registers 1:1 into the BIOS INT ABI
+;   r3 = EAX  r4 = EBX  r5 = ECX  r6 = EDX  r7 = ESI  r8 = EDI  r9 = ES base
+; calls INT_xx_PROC, then writes EAX–EDI back and patches guest EFLAGS.CF/ZF
+; from the Saffron FLAGS the handler returned.
 ;
-; Supported vectors: 0x10 (video), 0x13 (storage), 0x16 (keyboard).
-; Unknown vectors: read EAX AH bits, set AH=0x86 (function not supported),
-;   CF=1, write back, return.
+; Supported vectors: 10h video, 13h disk, 14h serial, 16h keyboard, 1Ah time.
+; Others: AH = 86h (function not supported), CF = 1.
 ;
-; Clobbers: r3–r12, r20–r22
+; Clobbers: r3–r12
 ;----------------------------------------------------------------------------;
 x86accel_bios_dispatch:
         push    r1
         push    r20
         push    r21
-        push    r22
 
-        mov     r20, r11                ; save vector
-
-        ; ── read all guest registers from MMIO ────────────────────────────────
-        ; MMIO layout (offsets from X86ACCEL_BASE):
-        ;   +0x10 EAX  +0x14 ECX  +0x18 EDX  +0x1C EBX
-        ;   +0x20 ESP  +0x24 EBP  +0x28 ESI  +0x2C EDI
-        ;   +0x30 EIP  +0x34 EFLAGS
-        ;   +0x38 CS_BASE  +0x3C DS_BASE  +0x40 ES_BASE
-        ;   +0x44 SS_BASE  +0x48 FS_BASE  +0x4C GS_BASE
+        mov     r20, r11                ; vector
         ldiu    r21, #X86ACCEL_BASE
+        ; MMIO: +0x10 EAX +0x14 ECX +0x18 EDX +0x1C EBX +0x28 ESI +0x2C EDI
+        ;       +0x34 EFLAGS +0x40 ES_BASE
+        ld.32   r3, [r21 + 0x10]
+        ld.32   r4, [r21 + 0x1C]
+        ld.32   r5, [r21 + 0x14]
+        ld.32   r6, [r21 + 0x18]
+        ld.32   r7, [r21 + 0x28]
+        ld.32   r8, [r21 + 0x2C]
+        ld.32   r9, [r21 + 0x40]
 
-        ld.32   r3,  [r21 + 0x10]      ; EAX
-        ld.32   r22, [r21 + 0x14]      ; ECX
-        ld.32   r8,  [r21 + 0x18]      ; EDX
-        ld.32   r9,  [r21 + 0x1C]      ; EBX
-        ld.32   r10, [r21 + 0x34]      ; EFLAGS
-        ld.32   r11, [r21 + 0x40]      ; ES_BASE
-
-        ; ── Extract IBM INT register values ───────────────────────────────────
-        ; INT 13h / 10h / 16h ABI: AH=(EAX>>8)&FF, AL=EAX&FF,
-        ;   CH=(ECX>>8)&FF, CL=ECX&FF, DH=(EDX>>8)&FF, DL=EDX&FF
-        ;   ES:BX → ES_BASE + EBX (flat)
-        ;
-        ; Saffron INT_*_PROC ABI (from storage.asm / video.asm comments):
-        ;   r3=AH, r4=AL, r5=CH, r6=CL, r7=DH, r8=DL, r9=flat_buf
-
-        mov     r4, r3
-        and     r4, r4, #0xFF           ; AL = EAX & 0xFF
-        shr     r3, r3, #8
-        and     r3, r3, #0xFF           ; AH = (EAX>>8) & 0xFF
-
-        mov     r5, r22
-        shr     r5, r5, #8
-        and     r5, r5, #0xFF           ; CH = (ECX>>8) & 0xFF
-        and     r6, r22, #0xFF          ; CL = ECX & 0xFF
-
-        mov     r7, r8
-        shr     r7, r7, #8
-        and     r7, r7, #0xFF           ; DH = (EDX>>8) & 0xFF
-        and     r8, r8, #0xFF           ; DL = EDX & 0xFF
-
-        ; flat buffer = ES_BASE + EBX
-        and     r9, r9, #0xFFFF         ; EBX low 16
-        add     r9, r9, r11             ; + ES_BASE
-
-        ; ── dispatch on vector ────────────────────────────────────────────────
         ldi     r12, #0x10
         cmp     r20, r12
         beq     xbd_int10
-
         ldi     r12, #0x13
         cmp     r20, r12
         beq     xbd_int13
-
+        ldi     r12, #0x14
+        cmp     r20, r12
+        beq     xbd_int14
         ldi     r12, #0x16
         cmp     r20, r12
         beq     xbd_int16
+        ldi     r12, #0x1A
+        cmp     r20, r12
+        beq     xbd_int1a
 
-        ; unknown vector — return AH=0x86 (function not supported), CF=1
-        ldi     r3, #0x86
-        bra     xbd_write_back_err
+        ; unsupported vector: AH = 86h, CF = 1
+        ldi     r12, #-65281            ; ~0xFF00
+        and     r3, r3, r12
+        ldi     r12, #0x8600
+        or      r3, r3, r12
+        rflags  r10
+        ldiu    r12, #0x4000            ; Saffron CF
+        or      r10, r10, r12
+        wflags  r10
+        bra     xbd_write_back
 
 xbd_int10:
         call    INT_10_PROC
-        bra     xbd_write_back_ok
-
+        bra     xbd_write_back
 xbd_int13:
         call    INT_13_PROC
-        ; r3=AH, r4=AL, r10=CF indicator
-        ; We propagate CF into the guest EFLAGS carry bit
-        bra     xbd_write_back_with_cf
-
+        bra     xbd_write_back
+xbd_int14:
+        call    INT_14_PROC
+        bra     xbd_write_back
 xbd_int16:
         call    INT_16_PROC
-        bra     xbd_write_back_ok
+        bra     xbd_write_back
+xbd_int1a:
+        call    INT_1A_PROC
 
-;----------------------------------------------------------------------------;
-; Write result registers back to MMIO and restore guest EFLAGS.CF
-;----------------------------------------------------------------------------;
+xbd_write_back:
+        rflags  r10                     ; capture CF/ZF before anything else
+        st.32   [r21 + 0x10], r3       ; EAX
+        st.32   [r21 + 0x1C], r4       ; EBX
+        st.32   [r21 + 0x14], r5       ; ECX
+        st.32   [r21 + 0x18], r6       ; EDX
+        st.32   [r21 + 0x28], r7       ; ESI
+        st.32   [r21 + 0x2C], r8       ; EDI
+        ; guest EFLAGS: CF (bit 0) ← Saffron CF (bit 14), ZF (bit 6) ← ZF (bit 12)
+        ld.32   r12, [r21 + 0x34]
+        ldi     r11, #-66               ; ~0x41
+        and     r12, r12, r11
+        shr     r11, r10, #14
+        and     r11, r11, #1
+        or      r12, r12, r11
+        shr     r11, r10, #12
+        and     r11, r11, #1
+        shl     r11, r11, #6
+        or      r12, r12, r11
+        st.32   [r21 + 0x34], r12
 
-xbd_write_back_err:
-        ldi     r10, #1                 ; CF = 1
-        bra     xbd_write_back_with_cf
-
-xbd_write_back_ok:
-        ldi     r10, #0                 ; CF = 0
-
-xbd_write_back_with_cf:
-        ; Rebuild EAX = (AH<<8) | AL
-        shl     r3, r3, #8
-        or      r3, r3, r4
-        st.32   [r21 + 0x10], r3       ; EAX ← result
-
-        ; Update EFLAGS.CF (bit 0): reload current guest EFLAGS and patch CF
-        ld.32   r12, [r21 + 0x34]      ; EFLAGS
-	  ldiu    r22, 0xFFFFFE
-	  ldiuh   r22, 0xFF
-        and     r12, r12, r22          ; clear CF
-        or      r12, r12, r10          ; set CF from r10
-        st.32   [r21 + 0x34], r12      ; EFLAGS ← patched
-
-        pop     r22
         pop     r21
         pop     r20
         pop     r1
