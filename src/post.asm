@@ -461,37 +461,26 @@ ram_test_ok:
 ; HI RAM detect (above 1 MB, reported in MB)
 ;----------------------------------------------------------------------------;
 POST_HIRAM_TEST:
-        ; VLIW HAZARD NOTE: ldiu and st/ld using the same register CANNOT be in
-        ; the same 4-slot bundle (no intra-bundle forwarding). The probe values
-        ; are loaded here (in their own bundle), then used in subsequent bundles.
-        ldiu    r15, #0x100000          ; probe start: 1 MB
-        ldi     r11, #0xA5              ; 8-bit probe pattern (fits in ldi)
-        ldi     r17, #0                 ; hi-RAM counter init
-        ldi     r18, #0x100000          ; 1 MB stride for scan loop (slot 4 → new bundle)
-        ; r15, r11, r17, r18 are now committed to register file for next bundle
-        st.64   [r15], r11              ; write probe pattern to 1 MB
-        ldi     r12, #0                 ; fill slot and separate st from ld
-        add     r16, r0, #0             ; fill slot (NOP-equivalent)
-        ldiu    r16, #0x00F00000        ; load MMIO stop addr (slot 4 → new bundle)
-        ; now ld.64 is in its own bundle, after st.64 has committed
-        ld.64   r12, [r15]
-        cmp     r12, r11
-        bne     post_hiram_none
-        ; scan upward in 1 MB blocks
+        ; Probe each megabyte above 1 MiB near its end (k MiB + 0xF0000): the
+        ; BIOS ROM runs past 1 MiB (0xF0000-0x10Cxxx), so probing at k MiB
+        ; itself would hit ROM for k = 1 and report no extended RAM at all.
+        ; r17 = megabytes found above 1 MiB (RAM ends below the MMIO window).
+        ldi     r11, #0xA5              ; probe pattern
+        ldiu    r18, #0x100000          ; 1 MiB
+        ldiu    r16, #0x00F00000        ; MMIO window: stop
+        ldi     r17, #0
 hiram_scan:
-        add     r17, r17, #1
-        ; multiply r17 × 1 MB: start = r17 × 0x100000
-        mul     r15, r17, r18           ; r18 = 0x100000 (already loaded above)
-        cmp     r15, r16                ; r16 = 0x00F00000 (already loaded above)
+        add     r10, r17, #1            ; k = found + 1
+        mul     r15, r10, r18
+        add     r15, r15, #0xF0000      ; probe address k MiB + 0xF0000
+        cmp     r15, r16
         bge     hiram_done
-        ; load r15 is available for next bundle
-        st.64   [r15], r11              ; write probe; r15 updated from mul in prior bundle
-        add     r0, r0, #0              ; fill slot to separate st from ld
-        add     r0, r0, #0              ; fill slot
-        add     r0, r0, #0              ; fill slot (forces bundle boundary)
+        st.64   [r15], r11
         ld.64   r12, [r15]
         cmp     r12, r11
-        beq     hiram_scan
+        bne     hiram_done
+        add     r17, r17, #1
+        bra     hiram_scan
 hiram_done:
         bra     hiram_store
 post_hiram_none:
