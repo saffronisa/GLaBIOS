@@ -1,0 +1,1950 @@
+; GLaBIOS Saffron Edition — storage.asm
+;----------------------------------------------------------------------------;
+; INT 13h disk services for the IBM-compatible ATA/IDE storage controller.
+;
+; IDE primary channel at PLATFORM_BASE+0x1F0–0x1F7 / +0x3F6.
+; Replaces old AtaMmioDevice (PLATFORM+0x5000, 64-bit DMA registers).
+; All data transfers are byte-at-a-time PIO (512 ld.8/st.8 per sector).
+;
+; Floppy (FDC): FDC_ENABLE = 1, 8272A driver.  IRQ 6 driven via BDA_FDC_IRQ_FLAG.
+; Cassette stubs:     CASSETTE  = 0, cassette calls return AH=0x86, CF=1.
+;
+; Register conventions (see glabios.asm / firmware/glabios.asm):
+;   r0   = zero
+;   r1   = ra (return address)
+;   r2   = sp
+;   r14  = PLATFORM_BASE (set at POST, never changed)
+;   r5–r9  args / scratch
+;   r10–r13 scratch
+;   r15+ callee-saved where noted
+;
+; Calling convention for exported storage helpers:
+;   bios_ata_read / bios_ata_write:
+;       r5 = drive (0–3)
+;       r6 = LBA bits [31:0]
+;       r7 = LBA bits [47:32]
+;       r8 = sector count
+;       r9 = buffer address (RAM)
+;     → r5 = 0 on success, error code on failure
+;
+;   bios_ata_ident:
+;       r5 = drive (0–3)
+;       r6 = 512-byte buffer address
+;     → r5 = 0 on success, error code on failure
+;
+;   bios_ata_status:
+;       r5 = drive (0–1)
+;     → r5 = raw IDE status byte
+;
+;   boot_add_entry:
+;       r5 = drive index (ATA) or seg byte (ROM)
+;       r6 = BOOT_TYPE_*
+;     → (no return value)
+;
+;   ata_probe_drive:
+;       r5 = drive index (0–3)
+;     → (no return value; updates BDA and BOOT table)
+;
+; INT 13h (INT_13_PROC):
+;   AH = function, DL = drive (0x80..0x83 = HD 0..3, <0x80 = floppy stub)
+;   See individual function comments for in/out parameters.
+;----------------------------------------------------------------------------;
+
+;============================================================================;
+;
+;                    * * *  I N T   1 3 h  D I S P A T C H  * * *
+;
+;============================================================================;
+
+;----------------------------------------------------------------------------;
+; INT_13_PROC — INT 13h disk services entry point
+;
+; Dispatches on AH for hard drives (DL >= 0x80).
+; Floppy requests (DL < 0x80) are all stubbed out (FDC_ENABLE = 0).
+;
+; Input:  AH = function, DL = drive, AL/CX/DX/ES:BX per function
+; Output: AH = status (0 = success), CF = 0 success / 1 error
+;----------------------------------------------------------------------------;
+INT_13_PROC:
+        push    r1
+        push    r20
+        push    r21
+        push    r22
+
+        ; ── save incoming regs into callee-saved slots ────────────────────────
+        ; r20 = AH (function), r21 = DL (drive), r22 = scratch
+        ; The INT 13h ABI uses Saffron registers as follows:
+        ;   r3  = AH (function number)
+        ;   r4  = AL (sector count for read/write)
+        ;   r5  = CH (cylinder high)
+        ;   r6  = CL (sector/cylinder bits)
+        ;   r7  = DH (head)
+        ;   r8  = DL (drive)
+        ;   r9  = ES:BX flattened buffer address
+        ; Callers populate these before jumping here.
+
+        ; r20 = function (AH)
+        mov     r20, r3
+        ; r21 = drive (DL)
+        mov     r21, r8
+
+        ; ── AH=1: status — handled before drive check ──────────────────────
+        ldi     r10, #1
+        cmp     r20, r10
+        beq     int_13_status
+
+        ; ── floppy stub (DL < 0x80) ────────────────────────────────────────
+        ; Saffron has no FDC (FDC_ENABLE = 0).
+        ; All floppy INT 13h calls return AH=0x01 (bad command), CF=1.
+        ldi     r10, #0x80
+        cmp     r21, r10
+        blt     int_13_fdc_stub
+
+        ; ── hard disk dispatch (DL >= 0x80) ────────────────────────────────
+        ; Translate DL to drive index 0–3: drive = DL - 0x80
+        ldi     r10, #0x80
+        sub     r22, r21, r10           ; r22 = drive index (0–3)
+
+        ; Bounds check: drive index must be 0–3
+        ldi     r10, #4
+        cmp     r22, r10
+        bge     int_13_bad_cmd
+
+        ; Clear last HD status
+        ldi     r10, #BDA_HD_LAST_ST
+        st.8    [r10], r0
+
+        ; Dispatch on function number
+        cmp     r20, r0
+        beq     int_13_reset
+
+        ldi     r10, #2
+        cmp     r20, r10
+        beq     int_13_read
+
+        ldi     r10, #3
+        cmp     r20, r10
+        beq     int_13_write
+
+        ldi     r10, #4
+        cmp     r20, r10
+        beq     int_13_verify
+
+        ldi     r10, #5
+        cmp     r20, r10
+        beq     int_13_format_stub
+
+        ldi     r10, #8
+        cmp     r20, r10
+        beq     int_13_get_params
+
+        ldi     r10, #0x15
+        cmp     r20, r10
+        beq     int_13_get_type
+
+        ; unknown function
+        bra     int_13_bad_cmd
+
+;----------------------------------------------------------------------------;
+; int_13_bad_cmd — return AH=0x01 invalid command, CF=1
+;----------------------------------------------------------------------------;
+int_13_bad_cmd:
+        ldi     r3, #0x01               ; AH = invalid command
+        ldi     r10, #BDA_HD_LAST_ST
+        st.8    [r10], r3
+        bra     int_13_exit_err
+
+;----------------------------------------------------------------------------;
+; INT 13, 0: Reset ATA/IDE controller (software reset via Device Control)
+;----------------------------------------------------------------------------;
+; Input:  AH=0, DL=drive (0x80–0x83)
+; Output: AH=0 success, CF=0
+;----------------------------------------------------------------------------;
+int_13_reset:
+        ; Assert SRST (bit2) in Device Control, then deassert
+        ldi     r11, #IDE_DEVCTL
+        add     r10, r14, r11
+        ldi     r11, #0x04              ; SRST bit
+        st.8    [r10], r11
+        ; hold reset briefly (a few polls is enough in simulation)
+        ldi     r11, #IDE_STATUS
+        add     r10, r14, r11
+int_13_reset_wait_bsy:
+        ld.8    r11, [r10]
+        and     r11, r11, #IDE_BSY
+        cmp     r11, r0
+        beq     int_13_reset_wait_bsy   ; wait for BSY to assert
+        ; deassert SRST
+        ldi     r11, #IDE_DEVCTL
+        add     r10, r14, r11
+        st.8    [r10], r0
+        ; wait for BSY to clear
+        ldi     r11, #IDE_STATUS
+        add     r10, r14, r11
+int_13_reset_poll:
+        ld.8    r11, [r10]
+        and     r11, r11, #IDE_BSY
+        cmp     r11, r0
+        bne     int_13_reset_poll
+
+        ldi     r3, #0                  ; AH = 0 (success)
+        ldi     r10, #BDA_HD_LAST_ST
+        st.8    [r10], r0
+        bra     int_13_exit_ok
+
+;----------------------------------------------------------------------------;
+; INT 13, 1: Get last operation status
+;----------------------------------------------------------------------------;
+; Output: AH = last HD status, CF = AH != 0
+;----------------------------------------------------------------------------;
+int_13_status:
+        ldi     r10, #BDA_HD_LAST_ST
+        ld.8    r3, [r10]               ; AH = last status
+        cmp     r3, r0
+        beq     int_13_exit_ok
+        bra     int_13_exit_err
+
+;----------------------------------------------------------------------------;
+; INT 13, 2: Read sectors
+;----------------------------------------------------------------------------;
+; Input:
+;   AL (r4)  = sector count (1–128)
+;   CH (r5)  = cylinder low byte
+;   CL (r6)  = sector [5:0] | cylinder high [7:6]
+;   DH (r7)  = head
+;   DL (r8)  = drive (0x80–0x83)
+;   ES:BX (r9) = flat buffer address
+;
+; Output: AL = sectors transferred, AH = status, CF
+;----------------------------------------------------------------------------;
+int_13_read:
+        push    r23
+        push    r24
+        push    r25
+
+        ; decode CHS → LBA
+        ; cylinder = CH | ((CL >> 6) << 8)
+        ;          = r5  | ((r6 >> 6) << 8)
+        shr     r23, r6, #6             ; r23 = CL[7:6] (cylinder high 2 bits)
+        shl     r23, r23, #8            ; r23 = cylinder_hi << 8
+        or      r23, r23, r5            ; r23 = full cylinder (10 bits)
+        ; sector = CL[5:0]
+        and     r24, r6, #0x3F          ; r24 = sector (1-based)
+        ; head = DH = r7
+        ; LBA = (cylinder * heads_per_cyl + head) * spt + (sector - 1)
+        ; Use 16 heads/cyl and 63 spt (standard CHS geometry for compat)
+        ldi     r25, #16
+        mul     r10, r23, r25           ; cylinder * 16
+        add     r10, r10, r7            ; + head
+        ldi     r11, #63
+        mul     r10, r10, r11           ; * 63
+        sub     r24, r24, #1            ; sector - 1
+        add     r10, r10, r24           ; + (sector - 1) = LBA
+
+        ; call ata_read_sector: r5=drive, r6=LBA_lo, r7=LBA_hi, r8=count, r9=buf
+        sub     r5, r21, #0x80          ; drive index
+        mov     r6, r10                 ; LBA lo
+        ldi     r7, #0                  ; LBA hi = 0 (CHS only addresses 28-bit)
+        mov     r8, r4                  ; sector count
+        ; r9 already = buffer address
+
+        call    ata_read_sector
+
+        ; r5 = 0 on success, error code on failure
+        mov     r3, r5                  ; AH = error code (0 = ok)
+        ldi     r10, #BDA_HD_LAST_ST
+        st.8    [r10], r3
+
+        ; AL = sectors transferred (on error = 0, on success = requested count)
+        cmp     r5, r0
+        beq     int_13_read_ok
+        ldi     r4, #0                  ; AL = 0 sectors on error
+        pop     r25
+        pop     r24
+        pop     r23
+        bra     int_13_exit_err
+
+int_13_read_ok:
+        ; r4 already = count (unchanged)
+        pop     r25
+        pop     r24
+        pop     r23
+        bra     int_13_exit_ok
+
+;----------------------------------------------------------------------------;
+; INT 13, 3: Write sectors
+;----------------------------------------------------------------------------;
+; Same parameter layout as INT 13,2 but writes.
+;----------------------------------------------------------------------------;
+int_13_write:
+        push    r23
+        push    r24
+        push    r25
+
+        shr     r23, r6, #6
+        shl     r23, r23, #8
+        or      r23, r23, r5
+        and     r24, r6, #0x3F
+        ldi     r25, #16
+        mul     r10, r23, r25
+        add     r10, r10, r7
+        ldi     r11, #63
+        mul     r10, r10, r11
+        sub     r24, r24, #1
+        add     r10, r10, r24
+
+        sub     r5, r21, #0x80
+        mov     r6, r10
+        ldi     r7, #0
+        mov     r8, r4
+
+        call    ata_write_sector
+
+        mov     r3, r5
+        ldi     r10, #BDA_HD_LAST_ST
+        st.8    [r10], r3
+
+        cmp     r5, r0
+        beq     int_13_write_ok
+        ldi     r4, #0
+        pop     r25
+        pop     r24
+        pop     r23
+        bra     int_13_exit_err
+
+int_13_write_ok:
+        pop     r25
+        pop     r24
+        pop     r23
+        bra     int_13_exit_ok
+
+;----------------------------------------------------------------------------;
+; INT 13, 4: Verify sectors
+;----------------------------------------------------------------------------;
+; Same as read but only checks status; does not return data to caller.
+; Reads sectors into ATA_SCRATCH and discards the data.
+;----------------------------------------------------------------------------;
+int_13_verify:
+        push    r23
+        push    r24
+        push    r25
+
+        shr     r23, r6, #6
+        shl     r23, r23, #8
+        or      r23, r23, r5
+        and     r24, r6, #0x3F
+        ldi     r25, #16
+        mul     r10, r23, r25
+        add     r10, r10, r7
+        ldi     r11, #63
+        mul     r10, r10, r11
+        sub     r24, r24, #1
+        add     r10, r10, r24
+
+        sub     r5, r21, #0x80
+        mov     r6, r10
+        ldi     r7, #0
+        mov     r8, r4
+        ldi     r9, #ATA_SCRATCH        ; discard data — read to scratch
+
+        call    ata_read_sector
+
+        mov     r3, r5
+        ldi     r10, #BDA_HD_LAST_ST
+        st.8    [r10], r3
+
+        cmp     r5, r0
+        pop     r25
+        pop     r24
+        pop     r23
+        beq     int_13_exit_ok
+        bra     int_13_exit_err
+
+;----------------------------------------------------------------------------;
+; INT 13, 5: Format track — not supported on ATA-lite
+;----------------------------------------------------------------------------;
+int_13_format_stub:
+        ldi     r3, #0x0C               ; write fault / unsupported
+        ldi     r10, #BDA_HD_LAST_ST
+        st.8    [r10], r3
+        bra     int_13_exit_err
+
+;----------------------------------------------------------------------------;
+; INT 13, 8: Get drive parameters
+;----------------------------------------------------------------------------;
+; Output:
+;   AH = 0
+;   AL = 0
+;   BL = drive type (03 = fixed)
+;   CH = max cylinder low byte
+;   CL = max sector [5:0] | max cylinder high [7:6]
+;   DH = max head
+;   DL = number of drives
+;   CF = 0
+;
+; Returns fixed geometry: 1023 cyls, 16 heads, 63 sectors (16 GB addressable)
+;----------------------------------------------------------------------------;
+int_13_get_params:
+        ; DL = number of hard disks
+        ldi     r10, #BDA_HD_COUNT
+        ld.8    r8, [r10]               ; DL = drive count
+
+        ; Return fixed CHS: cyl=1023, head=15 (0-based max), sec=63
+        ; CH = cyl low = 1023 & 0xFF = 0xFF
+        ldi     r5, #0xFF               ; CH
+        ; CL = sec[5:0] | cyl_hi[7:6]: sec=63=0x3F, cyl_hi = (1023>>8)&0x3 = 0x3
+        ;      = 0x3F | (0x3 << 6) = 0x3F | 0xC0 = 0xFF
+        ldi     r6, #0xFF               ; CL
+        ; DH = max head = 15 (0-based)
+        ldi     r7, #15                 ; DH
+        ; BL = drive type 3 = fixed disk
+        ldi     r4, #3                  ; BL (AL slot)
+        ldi     r3, #0                  ; AH = 0
+
+        ldi     r10, #BDA_HD_LAST_ST
+        st.8    [r10], r0
+        bra     int_13_exit_ok
+
+;----------------------------------------------------------------------------;
+; INT 13, 0x15: Get disk type
+;----------------------------------------------------------------------------;
+; Output:
+;   AH = 3 (fixed disk)
+;   BX:CX = number of 512-byte sectors (from ATA IDENTIFY, words 60–61)
+;   CF = 0
+;----------------------------------------------------------------------------;
+int_13_get_type:
+        push    r23
+
+        ; Issue IDENTIFY to get sector count
+        sub     r5, r21, #0x80          ; drive index
+        ldi     r6, #ATA_SCRATCH        ; buffer
+        call    bios_ata_ident
+
+        cmp     r5, r0
+        bne     int_13_get_type_err
+
+        ; IDENTIFY word 60 (bytes 120–121) = LBA 28-bit sector count lo
+        ; IDENTIFY word 61 (bytes 122–123) = LBA 28-bit sector count hi
+        ldi     r10, #(ATA_SCRATCH + 120)
+        ld.32   r23, [r10]              ; r23 = 32-bit sector count
+
+        ; CX = low 16, BX = high 16
+        and     r6, r23, #0xFFFF        ; CX
+        shr     r4, r23, #16            ; BX (high 16 in AL slot)
+        ldi     r3, #3                  ; AH = 3 (fixed disk)
+
+        ldi     r10, #BDA_HD_LAST_ST
+        st.8    [r10], r0
+        pop     r23
+        bra     int_13_exit_ok
+
+int_13_get_type_err:
+        ldi     r3, #0                  ; AH = 0 (no disk)
+        ldi     r10, #BDA_HD_LAST_ST
+        st.8    [r10], r0
+        pop     r23
+        bra     int_13_exit_ok          ; CF=0, AH=0 signals no drive
+
+;============================================================================;
+;
+;               * * *  F D C  I N T  1 3 h  D I S P A T C H  * * *
+;
+; FDC_ENABLE = 1: 8272A driver.  DL < 0x80 = floppy drive 0-3.
+; All floppy reads/writes are IRQ 6 driven (irq_do_fdc sets BDA_FDC_IRQ_FLAG).
+;
+; Register conventions:
+;   r20 = AH (function)
+;   r21 = DL (drive number, 0 or 1)
+;   r22 = scratch
+;
+;============================================================================;
+int_13_fdc_stub:
+        if      FDC_ENABLE
+
+        ; ── floppy dispatch (DL < 0x80) ────────────────────────────────────
+        ; Drive number = DL (already in r21).  Floppy drives 0–3 only.
+        ldi     r10, #4
+        cmp     r21, r10
+        bge     fdc_13_bad_cmd          ; drive > 3 → error
+
+        ; Dispatch on AH
+        cmp     r20, r0
+        beq     fdc_13_reset
+
+        ldi     r10, #1
+        cmp     r20, r10
+        beq     fdc_13_get_status
+
+        ldi     r10, #2
+        cmp     r20, r10
+        beq     fdc_13_read
+
+        ldi     r10, #3
+        cmp     r20, r10
+        beq     fdc_13_write
+
+        ldi     r10, #4
+        cmp     r20, r10
+        beq     fdc_13_verify
+
+        ldi     r10, #8
+        cmp     r20, r10
+        beq     fdc_13_get_params
+
+        bra     fdc_13_bad_cmd
+
+;----------------------------------------------------------------------------;
+; fdc_13_bad_cmd — AH=0x01 (invalid command), CF=1
+;----------------------------------------------------------------------------;
+fdc_13_bad_cmd:
+        ldi     r3, #0x01
+        ldi     r10, #BDA_FD_LAST_OP
+        st.8    [r10], r3
+        bra     int_13_exit_err
+
+;----------------------------------------------------------------------------;
+; AH=0: Reset FDC
+;----------------------------------------------------------------------------;
+fdc_13_reset:
+        call    fdc_init
+        ldi     r3, #0
+        ldi     r10, #BDA_FD_LAST_OP
+        st.8    [r10], r0
+        bra     int_13_exit_ok
+
+;----------------------------------------------------------------------------;
+; AH=1: Get last FDC operation status
+;----------------------------------------------------------------------------;
+fdc_13_get_status:
+        ldi     r10, #BDA_FD_LAST_OP
+        ld.8    r3, [r10]               ; AH = last status
+        cmp     r3, r0
+        beq     int_13_exit_ok
+        bra     int_13_exit_err
+
+;----------------------------------------------------------------------------;
+; AH=2: Read sectors
+; Input:  AL(r4)=count, CH(r5)=track, CL(r6)=sector(1-based),
+;         DH(r7)=head, DL(r21)=drive, r9=flat buf
+;----------------------------------------------------------------------------;
+fdc_13_read:
+        push    r23
+        push    r24
+        push    r25
+        push    r26
+        push    r27
+        push    r28
+
+        mov     r23, r4                 ; r23 = count
+        mov     r24, r5                 ; r24 = track (CH)
+        mov     r25, r6                 ; r25 = first sector (CL, 1-based)
+        mov     r26, r7                 ; r26 = head (DH)
+        mov     r27, r9                 ; r27 = buffer
+        ldi     r28, #0                 ; r28 = sectors done
+
+fdc_13_rd_loop:
+        cmp     r28, r23
+        bge     fdc_13_rd_ok
+
+        mov     r5, r21                 ; drive
+        mov     r6, r24                 ; track
+        mov     r7, r26                 ; head
+        add     r8, r25, r28            ; sector = base + done (1-based)
+        mov     r9, r27
+        call    fdc_read_sector
+
+        cmp     r5, r0
+        bne     fdc_13_rd_err
+
+        add     r27, r27, #512
+        add     r28, r28, #1
+        bra     fdc_13_rd_loop
+
+fdc_13_rd_err:
+        mov     r3, r5
+        ldi     r10, #BDA_FD_LAST_OP
+        st.8    [r10], r3
+        mov     r4, r28
+        pop     r28
+        pop     r27
+        pop     r26
+        pop     r25
+        pop     r24
+        pop     r23
+        bra     int_13_exit_err
+
+fdc_13_rd_ok:
+        ldi     r3, #0
+        ldi     r10, #BDA_FD_LAST_OP
+        st.8    [r10], r0
+        mov     r4, r28
+        pop     r28
+        pop     r27
+        pop     r26
+        pop     r25
+        pop     r24
+        pop     r23
+        bra     int_13_exit_ok
+
+;----------------------------------------------------------------------------;
+; AH=3: Write sectors (same parameter layout as read)
+;----------------------------------------------------------------------------;
+fdc_13_write:
+        push    r23
+        push    r24
+        push    r25
+        push    r26
+        push    r27
+        push    r28
+
+        mov     r23, r4
+        mov     r24, r5
+        mov     r25, r6
+        mov     r26, r7
+        mov     r27, r9
+        ldi     r28, #0
+
+fdc_13_wr_loop:
+        cmp     r28, r23
+        bge     fdc_13_wr_ok
+
+        mov     r5, r21
+        mov     r6, r24
+        mov     r7, r26
+        add     r8, r25, r28
+        mov     r9, r27
+        call    fdc_write_sector
+
+        cmp     r5, r0
+        bne     fdc_13_wr_err
+
+        add     r27, r27, #512
+        add     r28, r28, #1
+        bra     fdc_13_wr_loop
+
+fdc_13_wr_err:
+        mov     r3, r5
+        ldi     r10, #BDA_FD_LAST_OP
+        st.8    [r10], r3
+        mov     r4, r28
+        pop     r28
+        pop     r27
+        pop     r26
+        pop     r25
+        pop     r24
+        pop     r23
+        bra     int_13_exit_err
+
+fdc_13_wr_ok:
+        ldi     r3, #0
+        ldi     r10, #BDA_FD_LAST_OP
+        st.8    [r10], r0
+        mov     r4, r28
+        pop     r28
+        pop     r27
+        pop     r26
+        pop     r25
+        pop     r24
+        pop     r23
+        bra     int_13_exit_ok
+
+;----------------------------------------------------------------------------;
+; AH=4: Verify sectors (read and discard to a scratch buffer)
+;----------------------------------------------------------------------------;
+fdc_13_verify:
+        push    r23
+        push    r24
+        push    r25
+        push    r26
+        push    r28
+
+        mov     r23, r4
+        mov     r24, r5
+        mov     r25, r6
+        mov     r26, r7
+        ldi     r28, #0
+
+fdc_13_vfy_loop:
+        cmp     r28, r23
+        bge     fdc_13_vfy_ok
+
+        mov     r5, r21
+        mov     r6, r24
+        mov     r7, r26
+        add     r8, r25, r28
+        ldi     r9, #ATA_SCRATCH
+        call    fdc_read_sector
+
+        cmp     r5, r0
+        bne     fdc_13_vfy_err
+
+        add     r28, r28, #1
+        bra     fdc_13_vfy_loop
+
+fdc_13_vfy_err:
+        mov     r3, r5
+        ldi     r10, #BDA_FD_LAST_OP
+        st.8    [r10], r3
+        pop     r28
+        pop     r26
+        pop     r25
+        pop     r24
+        pop     r23
+        bra     int_13_exit_err
+
+fdc_13_vfy_ok:
+        ldi     r3, #0
+        ldi     r10, #BDA_FD_LAST_OP
+        st.8    [r10], r0
+        pop     r28
+        pop     r26
+        pop     r25
+        pop     r24
+        pop     r23
+        bra     int_13_exit_ok
+
+;----------------------------------------------------------------------------;
+; AH=8: Get drive parameters (returns 1.44 MB geometry)
+;----------------------------------------------------------------------------;
+fdc_13_get_params:
+        ; DL = number of floppy drives from EQUIP_FLAGS
+        ldi     r10, #BDA_EQUIP_FLAGS
+        ld.16   r11, [r10]
+        ; bits 7:6 = (floppy count - 1) when bit 0 set; simplify: read BDA
+        ; For now return 1 drive
+        ldi     r8, #1                  ; DL = 1 drive
+        ; BL = drive type: 4 = 1.44 MB
+        ldi     r4, #4
+        ; CX: CH = max track (79), CL = spt | (max_cyl_hi<<6)
+        ; max track = 79 (0x4F); spt = 18 (0x12); cyl_hi = 0
+        ; CH = 79 = 0x4F, CL = 0x12 | (0<<6) = 0x12
+        ldi     r5, #0x4F               ; CH = max track
+        ldi     r6, #0x12               ; CL = sectors per track (18)
+        ; DH = max head (1)
+        ldi     r7, #1                  ; DH = 1 (0-based max head)
+        ldi     r3, #0                  ; AH = 0
+        ldi     r10, #BDA_FD_LAST_OP
+        st.8    [r10], r0
+        bra     int_13_exit_ok
+
+        else
+
+        ; FDC disabled: return unsupported
+        ldi     r3, #0x01
+        ldi     r10, #BDA_FD_LAST_OP
+        st.8    [r10], r3
+        bra     int_13_exit_err
+
+        endif
+
+;============================================================================;
+;
+;           * * *  C A S S E T T E  S T U B S  (CASSETTE = 0)  * * *
+;
+; No cassette interface on Saffron.  Calls return AH=0x86 (not supported).
+;
+;============================================================================;
+int_13_cassette_stub:
+        ; CASSETTE = 0: not supported on Saffron.
+        ldi     r3, #0x86               ; AH = function not supported
+        bra     int_13_exit_err
+
+;----------------------------------------------------------------------------;
+; INT_13_PROC exit paths
+;----------------------------------------------------------------------------;
+int_13_exit_ok:
+        ; AH = r3, CF = 0
+        ; Clear carry: on Saffron there is no FLAGS carry-set instruction,
+        ; so we encode success/failure in the return value register.
+        ; The INT 13h ABI wrapper (in bios_services.asm or IVT) reads r3 (AH)
+        ; and sets CF = (AH != 0) before iret.
+        ldi     r10, #0                 ; CF indicator = 0 (success)
+        pop     r22
+        pop     r21
+        pop     r20
+        pop     r1
+        ret
+
+int_13_exit_err:
+        ; AH = r3 (non-zero error), CF indicator = 1
+        ldi     r10, #1                 ; CF indicator = 1 (error)
+        pop     r22
+        pop     r21
+        pop     r20
+        pop     r1
+        ret
+
+;============================================================================;
+;
+;               * * *  A T A / I D E  C O R E  R O U T I N E S  * * *
+;
+; IBM-compatible PIO transfers. r14 = PLATFORM_BASE (invariant).
+; Each sector requires 512 individual byte reads/writes from IDE_DATA (0x1F0).
+;
+;============================================================================;
+
+;----------------------------------------------------------------------------;
+; ide_select — set up Drive/Head and LBA registers for one sector
+;
+; In:  r20 = drive (0=master, 1=slave)
+;      r21 = LBA[31:0]
+; Clobbers: r10, r11
+;----------------------------------------------------------------------------;
+ide_select:
+        ; suppress IRQs during PIO
+        ldi     r11, #IDE_DEVCTL
+        add     r10, r14, r11
+        ldi     r11, #0x02              ; nIEN
+        st.8    [r10], r11
+
+        ; Drive/Head = 0xE0 | (slave<<4) | LBA[27:24]
+        shr     r11, r21, #24
+        and     r11, r11, #0x0F
+        shl     r10, r20, #4
+        and     r10, r10, #0x10
+        or      r11, r11, r10
+        or      r11, r11, #IDE_DRVHD_BASE
+        ldi     r10, #IDE_DRVHD
+        add     r10, r14, r10
+        st.8    [r10], r11
+
+        ; LBA bytes [7:0], [15:8], [23:16]
+        and     r11, r21, #0xFF
+        ldi     r10, #IDE_LBA0
+        add     r10, r14, r10
+        st.8    [r10], r11
+        shr     r11, r21, #8
+        and     r11, r11, #0xFF
+        ldi     r10, #IDE_LBA1
+        add     r10, r14, r10
+        st.8    [r10], r11
+        shr     r11, r21, #16
+        and     r11, r11, #0xFF
+        ldi     r10, #IDE_LBA2
+        add     r10, r14, r10
+        st.8    [r10], r11
+
+        ; sector count = 1 (we loop one sector at a time)
+        ldi     r10, #IDE_COUNT
+        add     r10, r14, r10
+        ldi     r11, #1
+        st.8    [r10], r11
+        ret
+
+;----------------------------------------------------------------------------;
+; ide_wait_bsy — poll IDE_STATUS until BSY clears; return status in r11
+; Clobbers: r10, r11
+;----------------------------------------------------------------------------;
+ide_wait_bsy:
+        ldi     r10, #IDE_STATUS
+        add     r10, r14, r10
+ide_wait_bsy_loop:
+        ld.8    r11, [r10]
+        and     r11, r11, #IDE_BSY
+        cmp     r11, r0
+        bne     ide_wait_bsy_loop
+        ; re-read full status
+        ldi     r10, #IDE_STATUS
+        add     r10, r14, r10
+        ld.8    r11, [r10]
+        ret
+
+;----------------------------------------------------------------------------;
+; ata_read_sector — read one or more sectors via IDE PIO
+;
+; Input:
+;   r5 = drive index (0=master, 1=slave)
+;   r6 = LBA [31:0]
+;   r7 = LBA [47:32] (ignored — LBA28 only)
+;   r8 = sector count
+;   r9 = destination buffer address
+;
+; Output:
+;   r5 = 0 on success, IDE error byte on failure
+;
+; Clobbers: r10, r11, r20–r23
+;----------------------------------------------------------------------------;
+ata_read_sector:
+        push    r1
+        push    r20
+        push    r21
+        push    r22
+        push    r23
+
+        mov     r20, r5                 ; drive
+        mov     r21, r6                 ; current LBA
+        mov     r22, r8                 ; remaining count
+        mov     r23, r9                 ; buffer pointer
+
+ata_rs_loop:
+        call    ide_select              ; sets up Drive/Head + LBA regs (r20, r21)
+
+        ; issue READ SECTORS command
+        ldi     r11, #IDE_CMD
+        add     r10, r14, r11
+        ldi     r11, #IDE_CMD_READ
+        st.8    [r10], r11
+
+        call    ide_wait_bsy            ; r11 = status after BSY clears
+
+        ; check ERR bit
+        and     r10, r11, #IDE_ERR_BIT
+        cmp     r10, r0
+        bne     ata_rs_error
+
+        ; DRQ must be set to transfer data
+        and     r10, r11, #IDE_DRQ
+        cmp     r10, r0
+        beq     ata_rs_error
+
+        ; read 512 bytes from data register into buffer
+        ldi     r11, #IDE_DATA
+        add     r10, r14, r11           ; r10 = IDE data reg address (constant in loop)
+        ldi     r11, #512
+ata_rs_data:
+        ld.8    r5, [r10]              ; read byte from IDE data port
+        st.8    [r23], r5              ; store to buffer
+        add     r23, r23, #1
+        sub     r11, r11, #1
+        cmp     r11, r0
+        bne     ata_rs_data
+
+        ; advance to next sector
+        add     r21, r21, #1
+        sub     r22, r22, #1
+        cmp     r22, r0
+        bne     ata_rs_loop
+
+        ; re-enable IRQs
+        ldi     r11, #IDE_DEVCTL
+        add     r10, r14, r11
+        st.8    [r10], r0
+
+        ldi     r5, #0
+        ldi     r10, #BDA_HD_LAST_ST
+        st.8    [r10], r0
+        pop     r23
+        pop     r22
+        pop     r21
+        pop     r20
+        pop     r1
+        ret
+
+ata_rs_error:
+        ldi     r11, #IDE_ERR
+        add     r10, r14, r11
+        ld.8    r5, [r10]
+        cmp     r5, r0
+        bne     ata_rs_err_store
+        ldi     r5, #0x04               ; generic ABRT if error reg is zero
+ata_rs_err_store:
+        ldi     r10, #BDA_HD_LAST_ST
+        st.8    [r10], r5
+        ldi     r11, #IDE_DEVCTL
+        add     r10, r14, r11
+        st.8    [r10], r0              ; re-enable IRQs
+        pop     r23
+        pop     r22
+        pop     r21
+        pop     r20
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; ata_write_sector — write one or more sectors via IDE PIO
+;
+; Input:  r5=drive, r6=LBA_lo, r7=LBA_hi (ignored), r8=count, r9=source buf
+; Output: r5=0 success / IDE error byte on failure
+; Clobbers: r10, r11, r20–r23
+;----------------------------------------------------------------------------;
+ata_write_sector:
+        push    r1
+        push    r20
+        push    r21
+        push    r22
+        push    r23
+
+        mov     r20, r5
+        mov     r21, r6
+        mov     r22, r8
+        mov     r23, r9
+
+ata_ws_loop:
+        call    ide_select
+
+        ; issue WRITE SECTORS command
+        ldi     r11, #IDE_CMD
+        add     r10, r14, r11
+        ldi     r11, #IDE_CMD_WRITE
+        st.8    [r10], r11
+
+        ; wait for DRQ before writing data
+        ldi     r11, #IDE_STATUS
+        add     r10, r14, r11
+ata_ws_drq_poll:
+        ld.8    r11, [r10]
+        and     r11, r11, #IDE_DRQ
+        cmp     r11, r0
+        beq     ata_ws_drq_poll
+
+        ; write 512 bytes to data register
+        ldi     r11, #IDE_DATA
+        add     r10, r14, r11
+        ldi     r11, #512
+ata_ws_data:
+        ld.8    r5, [r23]              ; read from source buffer
+        st.8    [r10], r5              ; write to IDE data port
+        add     r23, r23, #1
+        sub     r11, r11, #1
+        cmp     r11, r0
+        bne     ata_ws_data
+
+        ; wait for BSY to clear after the write
+        call    ide_wait_bsy            ; r11 = status
+
+        and     r10, r11, #IDE_ERR_BIT
+        cmp     r10, r0
+        bne     ata_ws_error
+
+        add     r21, r21, #1
+        sub     r22, r22, #1
+        cmp     r22, r0
+        bne     ata_ws_loop
+
+        ldi     r11, #IDE_DEVCTL
+        add     r10, r14, r11
+        st.8    [r10], r0
+
+        ldi     r5, #0
+        ldi     r10, #BDA_HD_LAST_ST
+        st.8    [r10], r0
+        pop     r23
+        pop     r22
+        pop     r21
+        pop     r20
+        pop     r1
+        ret
+
+ata_ws_error:
+        ldi     r11, #IDE_ERR
+        add     r10, r14, r11
+        ld.8    r5, [r10]
+        cmp     r5, r0
+        bne     ata_ws_err_store
+        ldi     r5, #0x04
+ata_ws_err_store:
+        ldi     r10, #BDA_HD_LAST_ST
+        st.8    [r10], r5
+        ldi     r11, #IDE_DEVCTL
+        add     r10, r14, r11
+        st.8    [r10], r0
+        pop     r23
+        pop     r22
+        pop     r21
+        pop     r20
+        pop     r1
+        ret
+
+;============================================================================;
+;
+;               * * *  B I O S  S E R V I C E  W R A P P E R S  * * *
+;
+;============================================================================;
+
+;----------------------------------------------------------------------------;
+; bios_ata_read — BIOS service table wrapper for ATA read
+;
+; in:  r5=drv, r6=lba_lo, r7=lba_hi, r8=cnt, r9=buf
+; out: r5=0 success / error code
+;----------------------------------------------------------------------------;
+bios_ata_read:
+        push    r1
+        call    ata_read_sector
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; bios_ata_write — BIOS service table wrapper for ATA write
+;
+; in:  r5=drv, r6=lba_lo, r7=lba_hi, r8=cnt, r9=buf
+; out: r5=0 success / error code
+;----------------------------------------------------------------------------;
+bios_ata_write:
+        push    r1
+        call    ata_write_sector
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; bios_ata_ident — issue ATA IDENTIFY DEVICE, read 512-byte result via PIO
+;
+; in:  r5 = drive index (0=master, 1=slave)
+;      r6 = 512-byte destination buffer address
+; out: r5 = 0 success / IDE error byte on failure
+;----------------------------------------------------------------------------;
+bios_ata_ident:
+        push    r1
+        push    r20
+        push    r21
+
+        mov     r20, r5                 ; drive
+        mov     r21, r6                 ; destination buffer
+
+        ; suppress IRQs
+        ldi     r11, #IDE_DEVCTL
+        add     r10, r14, r11
+        ldi     r11, #0x02
+        st.8    [r10], r11
+
+        ; Drive/Head: select drive, LBA mode, LBA[27:24]=0
+        shl     r11, r20, #4
+        and     r11, r11, #IDE_SLAVE_BIT
+        or      r11, r11, #IDE_DRVHD_BASE
+        ldi     r10, #IDE_DRVHD
+        add     r10, r14, r10
+        st.8    [r10], r11
+
+        ; Count=1, LBA=0
+        ldi     r10, #IDE_COUNT
+        add     r10, r14, r10
+        ldi     r11, #1
+        st.8    [r10], r11
+        ldi     r10, #IDE_LBA0
+        add     r10, r14, r10
+        st.8    [r10], r0
+        ldi     r10, #IDE_LBA1
+        add     r10, r14, r10
+        st.8    [r10], r0
+        ldi     r10, #IDE_LBA2
+        add     r10, r14, r10
+        st.8    [r10], r0
+
+        ; issue IDENTIFY DEVICE
+        ldi     r10, #IDE_CMD
+        add     r10, r14, r10
+        ldi     r11, #IDE_CMD_IDENT
+        st.8    [r10], r11
+
+        call    ide_wait_bsy            ; r11 = status
+
+        and     r10, r11, #IDE_ERR_BIT
+        cmp     r10, r0
+        bne     ata_ident_error
+
+        ; read 512-byte identity block
+        ldi     r11, #IDE_DATA
+        add     r10, r14, r11
+        ldi     r11, #512
+ata_ident_data:
+        ld.8    r5, [r10]
+        st.8    [r21], r5
+        add     r21, r21, #1
+        sub     r11, r11, #1
+        cmp     r11, r0
+        bne     ata_ident_data
+
+        ldi     r11, #IDE_DEVCTL
+        add     r10, r14, r11
+        st.8    [r10], r0
+
+        ldi     r5, #0
+        pop     r21
+        pop     r20
+        pop     r1
+        ret
+
+ata_ident_error:
+        ldi     r11, #IDE_ERR
+        add     r10, r14, r11
+        ld.8    r5, [r10]
+        cmp     r5, r0
+        bne     ata_ident_err_done
+        ldi     r5, #0x04
+ata_ident_err_done:
+        ldi     r11, #IDE_DEVCTL
+        add     r10, r14, r11
+        st.8    [r10], r0
+        pop     r21
+        pop     r20
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; bios_ata_status — read current IDE status register for a drive
+;
+; in:  r5 = drive index (0=master, 1=slave)
+; out: r5 = IDE status byte (bit7=BSY bit6=DRDY bit3=DRQ bit0=ERR)
+;----------------------------------------------------------------------------;
+bios_ata_status:
+        ; Select drive via Drive/Head, then read Alternate Status
+        shl     r11, r5, #4
+        and     r11, r11, #IDE_SLAVE_BIT
+        or      r11, r11, #IDE_DRVHD_BASE
+        ldi     r10, #IDE_DRVHD
+        add     r10, r14, r10
+        st.8    [r10], r11
+        ; use Alternate Status (0x3F6) — no IRQ side-effect
+        ldi     r10, #IDE_DEVCTL
+        add     r10, r14, r10
+        ld.8    r5, [r10]
+        ret
+
+;============================================================================;
+;
+;               * * *  B O O T  D E T E C T I O N  * * *
+;
+;============================================================================;
+
+;----------------------------------------------------------------------------;
+; boot_add_entry — append one entry to the BOOT_ENT_BASE table
+;
+; in:  r5 = drive index (ATA) or segment byte (ROM)
+;      r6 = BOOT_TYPE_* (BOOT_TYPE_ROM=1, BOOT_TYPE_MBR=2, BOOT_TYPE_GPT=3)
+; Clobbers: r10, r11, r12
+;----------------------------------------------------------------------------;
+boot_add_entry:
+        ldi     r10, #BOOT_ENT_CNT
+        ld.8    r11, [r10]              ; r11 = current count
+        ldi     r12, #BOOT_ENT_MAX
+        cmp     r11, r12
+        bge     bae_full                ; table full — discard
+
+        ; entry address = BOOT_ENT_BASE + (count * BOOT_ENT_SIZE)
+        ldi     r12, #BOOT_ENT_SIZE
+        mul     r12, r11, r12
+        ldi     r10, #BOOT_ENT_BASE
+        add     r10, r10, r12
+
+        st.8    [r10], r6               ; type byte
+        add     r10, r10, #1
+        st.8    [r10], r5               ; drive / seg byte
+
+        ; increment count
+        ldi     r10, #BOOT_ENT_CNT
+        ld.8    r11, [r10]
+        add     r11, r11, #1
+        st.8    [r10], r11
+
+bae_full:
+        ret
+
+;----------------------------------------------------------------------------;
+; ata_probe_drive — detect IDE drives (master + slave); read MBRs via PIO
+;
+; Probes drives 0 and 1 in sequence.  For each drive with a valid 55AA MBR,
+; adds a BOOT_TYPE_GPT or BOOT_TYPE_MBR entry and increments BDA_HD_COUNT.
+; r5 is ignored — both drives are always probed (IBM IDE = master/slave only).
+;
+; Clobbers: r5–r12, r20–r23
+;----------------------------------------------------------------------------;
+ata_probe_drive:
+        push    r1
+        push    r20
+        push    r21
+
+        ldi     r20, #0                 ; start with drive 0 (master)
+
+apd_next_drive:
+        ldi     r11, #2
+        cmp     r20, r11
+        bge     apd_all_done            ; probed both drives
+
+        ; read MBR (LBA 0, 1 sector) into ATA_SCRATCH via IDE PIO
+        mov     r5, r20
+        ldi     r6, #0                  ; LBA = 0
+        ldi     r7, #0
+        ldi     r8, #1                  ; 1 sector
+        ldi     r9, #ATA_SCRATCH
+        call    ata_read_sector         ; r5 = 0 on success
+
+        cmp     r5, r0
+        bne     apd_next                ; read error → skip this drive
+
+        ; check MBR boot signature: bytes 510–511 must be 55 AA
+        ldi     r10, #(ATA_SCRATCH + 510)
+        ld.8    r11, [r10]
+        ldi     r12, #0x55
+        cmp     r11, r12
+        bne     apd_next
+        ldi     r10, #(ATA_SCRATCH + 511)
+        ld.8    r11, [r10]
+        ldi     r12, #0xAA
+        cmp     r11, r12
+        bne     apd_next
+
+        ; valid MBR — increment BDA_HD_COUNT
+        ldi     r10, #BDA_HD_COUNT
+        ld.8    r11, [r10]
+        add     r11, r11, #1
+        st.8    [r10], r11
+
+        ; detect GPT protective MBR: partition type 0xEE at offset 0x1C2
+        ldi     r10, #(ATA_SCRATCH + 0x1C2)
+        ld.8    r11, [r10]
+        ldi     r12, #0xEE
+        cmp     r11, r12
+        beq     apd_gpt
+
+        mov     r5, r20
+        ldi     r6, #BOOT_TYPE_MBR
+        call    boot_add_entry
+        bra     apd_post_show
+
+apd_gpt:
+        mov     r5, r20
+        ldi     r6, #BOOT_TYPE_GPT
+        call    boot_add_entry
+
+apd_post_show:
+        if      POST_HD_COUNT
+        call    post_hd_show
+        endif
+
+apd_next:
+        add     r20, r20, #1            ; try next drive
+        bra     apd_next_drive
+
+apd_all_done:
+        pop     r21
+        pop     r20
+        pop     r1
+        ret
+
+;============================================================================;
+;
+;           * * *  P O S T  D I S P L A Y  H E L P E R S  * * *
+;
+;============================================================================;
+
+;----------------------------------------------------------------------------;
+; post_hd_show — display hard drive count on POST screen
+;
+; Mirrors original HDD_POST_SHOW_LOOP / display_hd_params behaviour.
+; Format: HD [ N Drive(s) ] on the ATA row of the POST capabilities panel
+;
+; Called after each successful drive probe and after all probes complete.
+; Reads BDA_HD_COUNT and POST_ATA_CNT.
+;
+; Clobbers: r5, r6, r7, r9, r10, r11, r13
+;----------------------------------------------------------------------------;
+post_hd_show:
+        push    r1
+        push    r25
+
+        ; POST row 3: ATA status (after header=0, RAM=1, HIRAM=2)
+        ldiu    r13, #(VRAM_BASE + 3*160)
+        ldi     r7, #ATTR_TXT
+        ldiu    r5, #str_lbl_ata
+        call    print_str
+        ldiu    r5, #str_sep_l
+        call    print_str
+        ldi     r7, #ATTR_VAL1
+        ldiu    r10, #BDA_HD_COUNT
+        ld.8    r9, [r10]
+        call    print_decimal
+        ldi     r7, #ATTR_TXT
+        ldiu    r5, #str_drives
+        call    print_str
+        ldiu    r5, #str_sep_r
+        call    print_str
+
+        pop     r25
+        pop     r1
+        ret
+
+;============================================================================;
+;
+;                       * * *  S T R I N G S  * * *
+;
+;============================================================================;
+
+;============================================================================;
+;
+;               * * *  F D C  C O R E  D R I V E R  * * *
+;
+; Requires FDC_ENABLE = 1.  r14 = PLATFORM_BASE (invariant).
+; IRQ 6 driven: irq_do_fdc (bios_services.asm) sets BDA_FDC_IRQ_FLAG.
+;
+;============================================================================;
+
+        if      FDC_ENABLE
+
+;----------------------------------------------------------------------------;
+; fdc_fifo_write — wait for RQM+DIO=0 then write one byte to FDC FIFO
+;
+; In:  r11 = byte to write
+; Clobbers: r10, r12
+;----------------------------------------------------------------------------;
+fdc_fifo_write:
+        ; Wait for MSR: RQM=1, DIO=0 (FDC ready for CPU write)
+        ldi     r10, #FDC_MSR
+        add     r10, r14, r10          ; r10 = address of MSR register
+fdc_fw_poll:
+        ld.8    r12, [r10]             ; r12 = MSR value (r10 preserved)
+        and     r12, r12, #(FDC_MSR_RQM | FDC_MSR_DIO)
+        cmp     r12, #FDC_MSR_RQM      ; RQM=1, DIO=0?
+        bne     fdc_fw_poll
+        ldi     r10, #FDC_DATA
+        add     r10, r14, r10
+        st.8    [r10], r11
+        ret
+
+;----------------------------------------------------------------------------;
+; fdc_fifo_read — wait for RQM+DIO=1 then read one result byte
+;
+; Out: r11 = byte read
+; Clobbers: r10, r12
+;----------------------------------------------------------------------------;
+fdc_fifo_read:
+        ldi     r10, #FDC_MSR
+        add     r10, r14, r10
+fdc_fr_poll:
+        ld.8    r12, [r10]
+        and     r12, r12, #(FDC_MSR_RQM | FDC_MSR_DIO)
+        cmp     r12, #(FDC_MSR_RQM | FDC_MSR_DIO)
+        bne     fdc_fr_poll
+        ldi     r10, #FDC_DATA
+        add     r10, r14, r10
+        ld.8    r11, [r10]
+        ret
+
+;----------------------------------------------------------------------------;
+; fdc_wait_irq — wait for IRQ 6 (BDA_FDC_IRQ_FLAG = 1), then clear flag
+;
+; Clobbers: r10, r11
+;----------------------------------------------------------------------------;
+fdc_wait_irq:
+        ldiu    r10, #BDA_FDC_IRQ_FLAG
+fdc_wi_poll:
+        ld.8    r11, [r10]
+        cmp     r11, r0
+        beq     fdc_wi_poll
+        st.8    [r10], r0               ; clear flag
+        ret
+
+;----------------------------------------------------------------------------;
+; fdc_sense_interrupt — issue SENSE INTERRUPT STATUS, discard 2 result bytes
+;
+; Clobbers: r10, r11
+;----------------------------------------------------------------------------;
+fdc_sense_interrupt:
+        push    r1
+        ldi     r11, #FDC_CMD_SENSE_INT
+        call    fdc_fifo_write
+        call    fdc_fifo_read           ; ST0 — discard
+        call    fdc_fifo_read           ; PCN — discard
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; fdc_init — reset FDC and wait for 4 sense-interrupt results
+;
+; Unmasks IRQ 6 in 8259A master PIC IMR before reset so IRQ fires correctly.
+; Clobbers: r10, r11, r12
+;----------------------------------------------------------------------------;
+fdc_init:
+        push    r1
+        push    r12
+
+        ; ── unmask IRQ 6 in 8259A master PIC IMR ─────────────────────────────
+        add     r10, r14, #PIC_MASTER_DATA
+        ld.8    r12, [r10]
+        and     r12, r12, #0xBF         ; clear bit 6 (unmask IRQ6 = FDC)
+        st.8    [r10], r12
+
+        ; ── clear IRQ flag in BDA ─────────────────────────────────────────────
+        ldiu    r10, #BDA_FDC_IRQ_FLAG
+        st.8    [r10], r0
+
+        ; ── DOR reset: assert then deassert ──────────────────────────────────
+        ldi     r10, #FDC_DOR
+        add     r10, r14, r10
+        ldi     r11, #FDC_DOR_RESET     ; bit2=0 → reset
+        st.8    [r10], r11
+        ; hold reset a few cycles (no real delay needed in Yardland)
+        ldi     r11, #FDC_DOR_NRESET    ; bit2=1 bit3=1 → release reset, DMA
+        st.8    [r10], r11
+
+        ; ── wait for reset-completion IRQ 6 ──────────────────────────────────
+        call    fdc_wait_irq
+
+        ; ── issue SENSE INTERRUPT STATUS × 4 (once per drive) ────────────────
+        call    fdc_sense_interrupt
+        call    fdc_sense_interrupt
+        call    fdc_sense_interrupt
+        call    fdc_sense_interrupt
+
+        ; ── SPECIFY: timing parameters ────────────────────────────────────────
+        ldi     r11, #FDC_CMD_SPECIFY
+        call    fdc_fifo_write
+        ldi     r11, #0xDF              ; SRT=13ms, HUT=240ms
+        call    fdc_fifo_write
+        ldi     r11, #0x02              ; HLT=4ms, ND=0 (DMA mode)
+        call    fdc_fifo_write
+        ; SPECIFY has no result phase
+
+        pop     r12
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; fdc_motor_on — turn on motor for drive r5, wait for spin-up
+;
+; In:  r5 = drive number (0 or 1)
+; Clobbers: r10, r11
+;----------------------------------------------------------------------------;
+fdc_motor_on:
+        ; DOR: not-reset, DMA-enable, motor bit = bit4 << drive, drive select
+        ldi     r11, #FDC_DOR_NRESET
+        or      r11, r11, r5            ; drive select bits [1:0]
+        ldi     r10, #0x10
+        shl     r10, r10, r5            ; motor bit: bit4 for drive 0, bit5 for 1
+        or      r11, r11, r10
+        ldi     r10, #FDC_DOR
+        add     r10, r14, r10
+        st.8    [r10], r11
+        ; Motor spin-up delay: ~500 ms on real hardware.
+        ; In Yardland this is instant; loop a few thousand iterations for compatibility.
+        ldi     r10, #0x4000
+fdc_motor_spin:
+        sub     r10, r10, #1
+        cmp     r10, r0
+        bne     fdc_motor_spin
+        ret
+
+;----------------------------------------------------------------------------;
+; fdc_recalibrate — seek drive to track 0
+;
+; In:  r5 = drive (0 or 1)
+; Out: r5 = 0 on success, 1 on error
+; Clobbers: r10, r11
+;----------------------------------------------------------------------------;
+fdc_recalibrate:
+        push    r1
+        push    r20
+
+        mov     r20, r5                 ; save drive
+
+        ; clear IRQ flag
+        ldiu    r10, #BDA_FDC_IRQ_FLAG
+        st.8    [r10], r0
+
+        ldi     r11, #FDC_CMD_RECAL
+        call    fdc_fifo_write
+        mov     r11, r20
+        call    fdc_fifo_write
+
+        call    fdc_wait_irq
+
+        ; SENSE INTERRUPT STATUS — check ST0
+        ldi     r11, #FDC_CMD_SENSE_INT
+        call    fdc_fifo_write
+        call    fdc_fifo_read           ; ST0 → r11
+        mov     r20, r11                ; save ST0
+        call    fdc_fifo_read           ; PCN — discard
+
+        ; ST0 bits 7:6 = IC: 00=normal, 01=abnormal, 10=invalid, 11=not ready
+        and     r11, r20, #0xC0
+        cmp     r11, r0                 ; IC=00 → success
+        beq     fdc_recal_ok
+        ldi     r5, #1
+        bra     fdc_recal_done
+fdc_recal_ok:
+        ldi     r5, #0
+fdc_recal_done:
+        pop     r20
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; fdc_dma_setup — program 8237A DMA channel 2 for FDC transfer
+;
+; In:  r9  = target buffer address (20-bit physical)
+;      r10 = mode byte (DMA2_MODE_READ or DMA2_MODE_WRITE)
+; Clobbers: r10, r11, r12
+;----------------------------------------------------------------------------;
+fdc_dma_setup:
+        push    r12
+        mov     r12, r10                ; save mode byte
+
+        ; ── clear flip-flop ───────────────────────────────────────────────────
+        ldi     r10, #DMA_FLIP_FLOP
+        add     r10, r14, r10
+        st.8    [r10], r0
+
+        ; ── address: low byte then high byte (16-bit) ────────────────────────
+        ldi     r10, #DMA2_ADDR
+        add     r10, r14, r10
+        mov     r11, r9
+        and     r11, r11, #0xFF
+        st.8    [r10], r11              ; addr lo
+        shr     r11, r9, #8
+        and     r11, r11, #0xFF
+        st.8    [r10], r11              ; addr hi
+
+        ; ── page register (bits 23:16) ────────────────────────────────────────
+        ldi     r10, #DMA2_PAGE
+        add     r10, r14, r10
+        shr     r11, r9, #16
+        and     r11, r11, #0xFF
+        st.8    [r10], r11
+
+        ; ── count: 511 (0x1FF), low byte then high byte ───────────────────────
+        ldi     r10, #DMA2_COUNT
+        add     r10, r14, r10
+        ldi     r11, #0xFF
+        st.8    [r10], r11              ; count lo (511 & 0xFF)
+        ldi     r11, #0x01
+        st.8    [r10], r11              ; count hi (511 >> 8)
+
+        ; ── mode register ─────────────────────────────────────────────────────
+        ldi     r10, #0x0B
+        add     r10, r14, r10
+        st.8    [r10], r12
+
+        ; ── unmask channel 2 ──────────────────────────────────────────────────
+        ldi     r10, #DMA2_MASK_PORT
+        add     r10, r14, r10
+        ldi     r11, #DMA2_UNMASK
+        st.8    [r10], r11
+
+        pop     r12
+        ret
+
+;----------------------------------------------------------------------------;
+; fdc_read_sector — read one 512-byte sector from floppy
+;
+; In:  r5 = drive (0 or 1)
+;      r6 = track (0–79)
+;      r7 = head  (0–1)
+;      r8 = sector (1–18)
+;      r9 = destination buffer address
+;
+; Out: r5 = 0 on success, FDC ST1 error byte on failure
+;
+; Clobbers: r10, r11, r20–r25
+;----------------------------------------------------------------------------;
+fdc_read_sector:
+        push    r1
+        push    r20
+        push    r21
+        push    r22
+        push    r23
+        push    r24
+
+        mov     r20, r5                 ; drive
+        mov     r21, r6                 ; track
+        mov     r22, r7                 ; head
+        mov     r23, r8                 ; sector
+        mov     r24, r9                 ; buffer
+
+        ; ── motor on + recalibrate ────────────────────────────────────────────
+        mov     r5, r20
+        call    fdc_motor_on
+
+        mov     r5, r20
+        call    fdc_recalibrate
+        cmp     r5, r0
+        bne     fdc_rs_error
+
+        ; ── DMA setup for READ (FDC→RAM) ─────────────────────────────────────
+        mov     r9, r24
+        ldi     r10, #DMA2_MODE_READ
+        call    fdc_dma_setup
+
+        ; ── clear IRQ flag ────────────────────────────────────────────────────
+        ldiu    r10, #BDA_FDC_IRQ_FLAG
+        st.8    [r10], r0
+
+        ; ── issue READ DATA command (9 bytes) ─────────────────────────────────
+        ; cmd[0]: FDC_CMD_READ = 0xE6 (MFM, skip, multi-track flag cleared)
+        ldi     r11, #FDC_CMD_READ
+        call    fdc_fifo_write
+        ; cmd[1]: unit = (head<<2) | drive
+        shl     r11, r22, #2
+        or      r11, r11, r20
+        call    fdc_fifo_write
+        ; cmd[2]: C = track
+        mov     r11, r21
+        call    fdc_fifo_write
+        ; cmd[3]: H = head
+        mov     r11, r22
+        call    fdc_fifo_write
+        ; cmd[4]: R = sector (1-based)
+        mov     r11, r23
+        call    fdc_fifo_write
+        ; cmd[5]: N = 2 (512 bytes/sector)
+        ldi     r11, #FDC_GEOM_N
+        call    fdc_fifo_write
+        ; cmd[6]: EOT = sector (last sector = this sector for single reads)
+        mov     r11, r23
+        call    fdc_fifo_write
+        ; cmd[7]: GPL = gap length
+        ldi     r11, #FDC_GEOM_GPL
+        call    fdc_fifo_write
+        ; cmd[8]: DTL = 0xFF (ignored when N>0)
+        ldi     r11, #FDC_GEOM_DTL
+        call    fdc_fifo_write
+
+        ; ── wait for command completion IRQ 6 ────────────────────────────────
+        call    fdc_wait_irq
+
+        ; ── read 7 result bytes (ST0, ST1, ST2, C, H, R, N) ─────────────────
+        call    fdc_fifo_read           ; ST0
+        mov     r10, r11                ; save ST0
+        call    fdc_fifo_read           ; ST1 → r11 (error bits)
+        mov     r24, r11                ; save ST1
+        call    fdc_fifo_read           ; ST2 — discard
+        call    fdc_fifo_read           ; C
+        call    fdc_fifo_read           ; H
+        call    fdc_fifo_read           ; R
+        call    fdc_fifo_read           ; N
+
+        ; check ST0 IC bits (7:6): 00=normal end
+        and     r11, r10, #0xC0
+        cmp     r11, r0
+        bne     fdc_rs_st1_error
+
+        ldi     r5, #0                  ; success
+        ldi     r10, #BDA_FD_LAST_OP
+        st.8    [r10], r0
+        bra     fdc_rs_done
+
+fdc_rs_st1_error:
+        mov     r5, r24                 ; return ST1 error byte
+        ldi     r10, #BDA_FD_LAST_OP
+        st.8    [r10], r5
+        bra     fdc_rs_done
+
+fdc_rs_error:
+        ldi     r5, #0x20               ; generic seek/recal error
+        ldi     r10, #BDA_FD_LAST_OP
+        st.8    [r10], r5
+
+fdc_rs_done:
+        pop     r24
+        pop     r23
+        pop     r22
+        pop     r21
+        pop     r20
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; fdc_write_sector — write one 512-byte sector to floppy
+;
+; Same parameter layout as fdc_read_sector.
+; Out: r5 = 0 on success, error byte on failure
+;----------------------------------------------------------------------------;
+fdc_write_sector:
+        push    r1
+        push    r20
+        push    r21
+        push    r22
+        push    r23
+        push    r24
+
+        mov     r20, r5
+        mov     r21, r6
+        mov     r22, r7
+        mov     r23, r8
+        mov     r24, r9
+
+        mov     r5, r20
+        call    fdc_motor_on
+
+        mov     r5, r20
+        call    fdc_recalibrate
+        cmp     r5, r0
+        bne     fdc_ws_error
+
+        ; DMA setup for WRITE (RAM→FDC)
+        mov     r9, r24
+        ldi     r10, #DMA2_MODE_WRITE
+        call    fdc_dma_setup
+
+        ldiu    r10, #BDA_FDC_IRQ_FLAG
+        st.8    [r10], r0
+
+        ; WRITE DATA command (0xC5)
+        ldi     r11, #FDC_CMD_WRITE
+        call    fdc_fifo_write
+        shl     r11, r22, #2
+        or      r11, r11, r20
+        call    fdc_fifo_write
+        mov     r11, r21
+        call    fdc_fifo_write
+        mov     r11, r22
+        call    fdc_fifo_write
+        mov     r11, r23
+        call    fdc_fifo_write
+        ldi     r11, #FDC_GEOM_N
+        call    fdc_fifo_write
+        mov     r11, r23
+        call    fdc_fifo_write
+        ldi     r11, #FDC_GEOM_GPL
+        call    fdc_fifo_write
+        ldi     r11, #FDC_GEOM_DTL
+        call    fdc_fifo_write
+
+        call    fdc_wait_irq
+
+        call    fdc_fifo_read           ; ST0
+        mov     r10, r11
+        call    fdc_fifo_read           ; ST1
+        mov     r24, r11
+        call    fdc_fifo_read           ; ST2 — discard
+        call    fdc_fifo_read           ; C
+        call    fdc_fifo_read           ; H
+        call    fdc_fifo_read           ; R
+        call    fdc_fifo_read           ; N
+
+        and     r11, r10, #0xC0
+        cmp     r11, r0
+        bne     fdc_ws_st1_error
+
+        ldi     r5, #0
+        ldi     r10, #BDA_FD_LAST_OP
+        st.8    [r10], r0
+        bra     fdc_ws_done
+
+fdc_ws_st1_error:
+        mov     r5, r24
+        ldi     r10, #BDA_FD_LAST_OP
+        st.8    [r10], r5
+        bra     fdc_ws_done
+
+fdc_ws_error:
+        ldi     r5, #0x20
+        ldi     r10, #BDA_FD_LAST_OP
+        st.8    [r10], r5
+
+fdc_ws_done:
+        pop     r24
+        pop     r23
+        pop     r22
+        pop     r21
+        pop     r20
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; floppy_probe_drive — detect floppy drive 0 (A:); add boot entry if bootable
+;
+; Reads track 0, head 0, sector 1.  If 55AA at offset 510, registers a
+; BOOT_TYPE_FDD entry.  Updates BDA_EQUIP_FLAGS floppy count.
+;
+; Clobbers: r5–r12
+;----------------------------------------------------------------------------;
+floppy_probe_drive:
+        push    r1
+        push    r20
+
+        ; Try to read boot sector from drive 0, track 0, head 0, sector 1
+        ldi     r5, #0                  ; drive A:
+        ldi     r6, #0                  ; track 0
+        ldi     r7, #0                  ; head 0
+        ldi     r8, #1                  ; sector 1
+        ldi     r9, #ATA_SCRATCH        ; scratch buffer
+        call    fdc_read_sector
+
+        cmp     r5, r0
+        bne     fpd_no_drive
+
+        ; check 55AA boot signature
+        ldi     r10, #(ATA_SCRATCH + 510)
+        ld.8    r11, [r10]
+        ldi     r12, #0x55
+        cmp     r11, r12
+        bne     fpd_not_bootable
+        ldi     r10, #(ATA_SCRATCH + 511)
+        ld.8    r11, [r10]
+        ldi     r12, #0xAA
+        cmp     r11, r12
+        bne     fpd_not_bootable
+
+        ; bootable floppy — add BOOT_TYPE_FDD entry
+        ldi     r5, #0                  ; drive index 0
+        ldi     r6, #BOOT_TYPE_FDD
+        call    boot_add_entry
+
+fpd_not_bootable:
+        ; drive present but no boot sector — still update equipment flags
+        ; to show 1 floppy drive
+        ldi     r10, #BDA_EQUIP_FLAGS
+        ld.16   r11, [r10]
+        or      r11, r11, #0x0001       ; bit0=1: floppy drives installed
+        ; bits 7:6 = number_of_floppies - 1 (0b00 = 1 drive)
+        ; already 0 → 1 drive
+        st.16   [r10], r11
+
+        if      POST_FD_COUNT
+        call    post_fd_show
+        endif
+
+fpd_no_drive:
+        pop     r20
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; post_fd_show — display floppy drive count on POST screen
+;----------------------------------------------------------------------------;
+post_fd_show:
+        push    r1
+
+        ; Position at FDC row (row 7 in the capabilities panel)
+        ldi     r13, #(VRAM_BASE + 7*160 + 2)
+
+        ldi     r7, #ATTR_TXT
+        ldiu    r5, #str_lbl_fdc
+        call    print_str
+
+        ldiu    r5, #str_sep_l
+        call    print_str
+
+        ldi     r7, #ATTR_VAL1
+        ldi     r9, #1                  ; 1 drive detected
+        call    print_decimal
+
+        ldi     r7, #ATTR_TXT
+        ldiu    r5, #str_fd_drives
+        call    print_str
+
+        ldiu    r5, #str_sep_r
+        call    print_str
+
+        ldi     r7, #ATTR_VAL2
+        ldiu    r5, #str_fd_parms
+        call    print_str
+
+        pop     r1
+        ret
+
+        endif   ; FDC_ENABLE
+
+;============================================================================;
+;                       * * *  S T R I N G S  * * *
+;============================================================================;
+
+str_lbl_ata:
+        db    "ATA    ", 0            ; 7 chars padded — POST column label
+
+str_drives:
+        db    " Drive(s)", 0
+
+str_hd_parms:
+        db    " CHS 1023/16/63", 0
+
+; str_sep_l and str_sep_r are defined in the main glabios.asm / post.asm.
+; print_str, print_decimal are defined in firmware/glabios.asm.
+
+str_lbl_fdc:
+        db    "FDC    ", 0
+
+str_fd_drives:
+        db    " Drive(s)", 0
+
+str_fd_parms:
+        db    " 1.44MB", 0
