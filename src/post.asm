@@ -599,6 +599,12 @@ POST_DONE:
         call    meep                    ; single short beep: POST OK
 
 ;----------------------------------------------------------------------------;
+; Page allocator + MMU on (paging.asm).  Needs the RAM size and MMU probe.
+;----------------------------------------------------------------------------;
+        call    page_init
+        call    mmu_setup
+
+;----------------------------------------------------------------------------;
 ; BIOS service table init (23 × 8-byte pointers at 0x510)
 ;----------------------------------------------------------------------------;
         call    bios_svctbl_init

@@ -368,6 +368,22 @@ MBR_PHYS        equ     0x00007C00  ; standard MBR/bootsector load address
 ; MMU register block
 ;----------------------------------------------------------------------------;
 MMU_BASE        equ     0x00F01000
+MMU_CTRL_OFF    equ     0x00        ; bit0 = enable translation
+MMU_ASID_OFF    equ     0x08
+MMU_PTBASE_OFF  equ     0x10        ; L1 page-table PA (docs/isa.md §5.4)
+
+;----------------------------------------------------------------------------;
+; Page allocator / page tables (paging.asm, docs/memory-map.md)
+;----------------------------------------------------------------------------;
+PG_SIZE         equ     0x10000     ; 64 KiB pages
+PG_MAX_PAGES    equ     0xF0        ; RAM below the MMIO window (0x00F0_0000)
+MMU_L1_PA       equ     0x000040F0  ; u64: L1 table PA (0 = MMU off)
+PG_NPAGES       equ     0x000040F8  ; u16: pages of RAM managed
+PG_MAP          equ     0x00004100  ; PG_MAX_PAGES bytes: 0 free, 1 in use
+PTE_V           equ     0x01
+PTE_RWX         equ     0x0F        ; V | R | W | X
+PTE_RW          equ     0x07        ; V | R | W
+PTE_MMIO        equ     0x27        ; V | R | W | NC
 
 ;----------------------------------------------------------------------------;
 ; VGA / Blitter â€” PLATFORM_BASE offsets
@@ -775,4 +791,5 @@ ISA_TYPE:
         include "boot.asm"
         include "basic.asm"
         include "x86accel.asm"
+        include "paging.asm"
         include "services.asm"
