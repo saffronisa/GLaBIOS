@@ -492,8 +492,17 @@ x86_ibm_boot_hdd:
         call    x86_guest_setup         ; r5 != 0 → legacy copy mode
         call    x86_guest_load_boot
 
-        ; build IBM hard-disk MBR context: DL = 0x80 | drive
-        or      r20, r20, #0x80
+        ; build IBM hard-disk MBR context: DL = 80h + BIOS disk number of
+        ; this IDE slot (ATA_HD_MAP: 80h is slot 1 if the master is a CD-ROM)
+        ldiu    r10, #ATA_HD_MAP
+        ld.8    r11, [r10]
+        cmp     r11, r20
+        bne     xib_dl81
+        ldi     r20, #0x80
+        bra     xib_dl
+xib_dl81:
+        ldi     r20, #0x81
+xib_dl:
         call    x86_ibm_ctx_init        ; uses r20 as DL
 
         ldiu    r5, #X86CTX_ADDR

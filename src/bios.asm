@@ -381,6 +381,8 @@ PG_NPAGES       equ     0x000040F8  ; u16: pages of RAM managed
 PG_MAP          equ     0x00004100  ; PG_MAX_PAGES bytes: 0 free, 1 in use
 X86_GPAGES      equ     0x00004200  ; 17 x u32: Saffron PA backing each x86 guest page
 X86_GUEST_READY equ     0x00004248  ; u8: 1 once the guest page list is set up
+ATA_HD_MAP      equ     0x00004250  ; 2 x u8: IDE slot of BIOS disk 80h / 81h (POST)
+ATA_CD_SLOT     equ     0x00004252  ; u8: IDE slot of the ATAPI CD-ROM, FFh = none
 FDC_BOUNCE      equ     0x00004600  ; 512 B physical DMA bounce buffer (floppy)
 X86_WINDOW_HI   equ     0x001000    ; X86_WINDOW = 0x10_0000_0000 (bits 47:24, for ldiuh)
 X86_WINDOW_L1IX equ     0x80        ; L1 index of X86_WINDOW (VA >> 29)

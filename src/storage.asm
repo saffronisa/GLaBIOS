@@ -231,6 +231,13 @@ int13_core:
         cmp     r22, r10
         bgeu    int_13_bad_cmd
 
+        ; BIOS disk number -> IDE slot (POST's map: a CD-ROM or an empty
+        ; master moves the hard disks).  From here on r21 = 80h + slot.
+        ldiu    r10, #ATA_HD_MAP
+        add     r10, r10, r22
+        ld.8    r22, [r10]
+        add     r21, r22, #0x80
+
         ; AH=01h reports the previous status, so test it before clearing it
         ldi     r10, #1
         cmp     r20, r10
@@ -1424,25 +1431,71 @@ bae_full:
         ret
 
 ;----------------------------------------------------------------------------;
-; ata_probe_drive — detect IDE drives (master + slave); read MBRs via PIO
+; ata_probe_drive -- detect the IDE devices in slot 0 (master) and 1 (slave)
 ;
-; Probes drives 0 and 1 in sequence.  For each drive with a valid 55AA MBR,
-; adds a BOOT_TYPE_GPT or BOOT_TYPE_MBR entry and increments BDA_HD_COUNT.
-; r5 is ignored — both drives are always probed (IBM IDE = master/slave only).
+; IDENTIFY DEVICE on each slot.  Success: a hard disk -- it gets the next
+; BIOS disk number (ATA_HD_MAP, BDA_HD_COUNT), and a boot entry if its MBR
+; ends in 55AA.  Aborted with the ATAPI signature (LBA mid/high = 14h/EBh):
+; the CD-ROM drive (ATA_CD_SLOT).  Otherwise nothing is there.
+; (Until 2026-11-28 a disk counted only if it had an MBR, and BIOS disk n was
+; always slot n, so a CD-ROM or blank master hid the slave disk.)
 ;
-; Clobbers: r5–r12, r20–r23
+; Clobbers: r5-r12, r20-r23
 ;----------------------------------------------------------------------------;
 ata_probe_drive:
         push    r1
         push    r20
         push    r21
 
-        ldi     r20, #0                 ; start with drive 0 (master)
+        ldiu    r10, #ATA_HD_MAP
+        st.8    [r10], r0
+        st.8    [r10 + 1], r0
+        ldiu    r10, #ATA_CD_SLOT
+        ldi     r11, #0xFF
+        st.8    [r10], r11
+
+        ldi     r20, #0                 ; slot 0 (master)
 
 apd_next_drive:
         ldi     r11, #2
         cmp     r20, r11
-        bge     apd_all_done            ; probed both drives
+        bge     apd_all_done
+
+        mov     r5, r20
+        ldi     r6, #ATA_SCRATCH
+        call    bios_ata_ident          ; r5 = 0: an ATA hard disk
+        cmp     r5, r0
+        beq     apd_disk
+
+        ; aborted: ATAPI signature?
+        ldi     r10, #IDE_LBA1
+        add     r10, r14, r10
+        ld.8    r11, [r10]
+        ldi     r12, #0x14
+        cmp     r11, r12
+        bne     apd_next
+        ldi     r10, #IDE_LBA2
+        add     r10, r14, r10
+        ld.8    r11, [r10]
+        ldi     r12, #0xEB
+        cmp     r11, r12
+        bne     apd_next
+        ldiu    r10, #ATA_CD_SLOT
+        st.8    [r10], r20
+        if      POST_HD_COUNT
+        call    post_hd_show
+        endif
+        bra     apd_next
+
+apd_disk:
+        ; BIOS disk number BDA_HD_COUNT -> this slot
+        ldi     r10, #BDA_HD_COUNT
+        ld.8    r11, [r10]
+        ldiu    r12, #ATA_HD_MAP
+        add     r12, r12, r11
+        st.8    [r12], r20
+        add     r11, r11, #1
+        st.8    [r10], r11
 
         ; read MBR (LBA 0, 1 sector) into ATA_SCRATCH via IDE PIO
         mov     r5, r20
@@ -1451,27 +1504,20 @@ apd_next_drive:
         ldi     r8, #1                  ; 1 sector
         ldi     r9, #ATA_SCRATCH
         call    ata_read_sector         ; r5 = 0 on success
-
         cmp     r5, r0
-        bne     apd_next                ; read error → skip this drive
+        bne     apd_post_show
 
-        ; check MBR boot signature: bytes 510–511 must be 55 AA
+        ; check MBR boot signature: bytes 510-511 must be 55 AA
         ldi     r10, #(ATA_SCRATCH + 510)
         ld.8    r11, [r10]
         ldi     r12, #0x55
         cmp     r11, r12
-        bne     apd_next
+        bne     apd_post_show
         ldi     r10, #(ATA_SCRATCH + 511)
         ld.8    r11, [r10]
         ldi     r12, #0xAA
         cmp     r11, r12
-        bne     apd_next
-
-        ; valid MBR — increment BDA_HD_COUNT
-        ldi     r10, #BDA_HD_COUNT
-        ld.8    r11, [r10]
-        add     r11, r11, #1
-        st.8    [r10], r11
+        bne     apd_post_show
 
         ; detect GPT protective MBR: partition type 0xEE at offset 0x1C2
         ldi     r10, #(ATA_SCRATCH + 0x1C2)
@@ -1496,7 +1542,7 @@ apd_post_show:
         endif
 
 apd_next:
-        add     r20, r20, #1            ; try next drive
+        add     r20, r20, #1            ; next slot
         bra     apd_next_drive
 
 apd_all_done:
@@ -1540,6 +1586,16 @@ post_hd_show:
         ldi     r7, #ATTR_TXT
         ldiu    r5, #str_drives
         call    print_str
+        ldiu    r10, #ATA_CD_SLOT       ; + CD-ROM
+        ld.8    r11, [r10]
+        ldi     r10, #0xFF
+        cmp     r11, r10
+        beq     phs_no_cd
+        ldi     r7, #ATTR_VAL1
+        ldiu    r5, #str_plus_cd
+        call    print_str
+phs_no_cd:
+        ldi     r7, #ATTR_TXT
         ldiu    r5, #str_sep_r
         call    print_str
 
@@ -2275,6 +2331,9 @@ str_lbl_ata:
 
 str_drives:
         db    " Drive(s)", 0
+
+str_plus_cd:
+        db    " + CD-ROM", 0
 
 str_hd_parms:
         db    " CHS 1023/16/63", 0
