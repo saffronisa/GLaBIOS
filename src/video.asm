@@ -192,6 +192,20 @@ int10_0_setmode:
         cmp     r10, r11
         beq     i0_vesa
         and     r5, r6, #7                  ; clamp to 0–7
+        ; CGA graphics: 4 = 320×200 colour, 5 = 320×200 grey, 6 = 640×200 2-colour
+        ldi     r10, #4
+        cmp     r5, r10
+        blt     i0_text
+        ldi     r10, #7
+        cmp     r5, r10
+        bge     i0_text
+        push    r5
+        call    bios_vid_setmode            ; renderer: CGA path (mode != 3)
+        pop     r5
+        call    bios_vid_init_gfx
+        bra     int10_iret
+i0_text:
+        ldi     r5, #VID_MODE_TEXT80        ; text modes: 80×25 colour (mode 3)
         bra     i0_have_mode
 i0_vesa:
         mov     r5, r6
@@ -758,6 +772,88 @@ bvi_crtc_done:
         ret
 
 
+;----------------------------------------------------------------------------;
+; bios_vid_init_gfx -- CGA graphics mode r5 (4, 5 or 6)
+;
+; CRTC from crtc_gfx_tab, mode control 0Ah / 0Eh / 1Eh, colour select 30h
+; (320-wide: palette 1, bright) or 3Fh (640-wide: white foreground), the
+; 16 KiB regen buffer at B8000h cleared, and the BDA video fields set, so
+; INT 10h AH=0Fh reports the mode (Windows 3.0's CGA driver sets mode 6 and
+; checks; with every mode answered as 3 it retried and crashed).
+; Clobbers: r3, r10-r12
+;----------------------------------------------------------------------------;
+bios_vid_init_gfx:
+        add     r10, r14, #CGA_CTRL
+        st.8    [r10], r0                   ; video off while reprogramming
+        ldi     r12, #0
+        ldiu    r11, #crtc_gfx_tab
+bvig_crtc:
+        ldi     r3, #12
+        cmp     r12, r3
+        bge     bvig_crtc_done
+        add     r10, r14, #CGA_IDX
+        st.8    [r10], r12
+        ld.8    r3, [r11]
+        add     r10, r14, #CGA_DATA
+        st.8    [r10], r3
+        add     r11, r11, #1
+        add     r12, r12, #1
+        bra     bvig_crtc
+bvig_crtc_done:
+        ; clear the 16 KiB regen buffer
+        ldiu    r10, #VRAM_BASE
+        ldi     r12, #2048
+bvig_clear:
+        st.64   [r10], r0
+        add     r10, r10, #8
+        sub     r12, r12, #1
+        cmp     r12, r0
+        bne     bvig_clear
+        ; mode control / colour select / columns per mode
+        ldi     r11, #0x0A                  ; 4: graphics, colour, video on
+        ldi     r12, #0x30
+        ldi     r3, #40
+        ldi     r10, #5
+        cmp     r5, r10
+        bne     bvig_not5
+        ldi     r11, #0x0E                  ; 5: + colour burst off (grey)
+bvig_not5:
+        ldi     r10, #6
+        cmp     r5, r10
+        bne     bvig_regs
+        ldi     r11, #0x1E                  ; 6: 640-wide, mono, video on
+        ldi     r12, #0x3F
+        ldi     r3, #80
+bvig_regs:
+        add     r10, r14, #CGA_COLOR
+        st.8    [r10], r12
+        add     r10, r14, #CGA_CTRL
+        st.8    [r10], r11
+        ldi     r10, #BDA_VID_MODE_REG
+        st.8    [r10], r11
+        ldi     r10, #BDA_VID_COLOR
+        st.8    [r10], r12
+        ldi     r10, #BDA_VID_MODE
+        st.8    [r10], r5
+        ldi     r10, #BDA_VID_COLS
+        st.16   [r10], r3
+        ldi     r10, #BDA_VID_BUF_SZ
+        ldiu    r11, #0x4000
+        st.16   [r10], r11
+        ldi     r10, #BDA_VID_SEG
+        st.16   [r10], r0
+        ldi     r10, #BDA_VID_PAGE
+        st.8    [r10], r0
+        ldi     r10, #BDA_VID_ROW           ; cursor home
+        st.8    [r10], r0
+        st.8    [r10 + 1], r0
+        ret
+
+; CRTC registers 0-11 for the CGA graphics modes (IBM values, modes 4/5/6)
+crtc_gfx_tab:
+        db    0x38, 0x28, 0x2D, 0x0A, 0x7F, 0x06, 0x64, 0x70, 0x02, 0x01, 0x06, 0x07
+
+        align   5               ; bundle boundary (code after data)
 ;----------------------------------------------------------------------------;
 ; CRTC register values for 80×25 CGA text mode
 ; Registers 0–11 (12 bytes): same as IBM PC CGA 80-col mode 3
