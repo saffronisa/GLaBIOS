@@ -524,6 +524,9 @@ mmu_probe_done:
 ; [25B] Install IVT entries from bios_services.asm
 ;----------------------------------------------------------------------------;
         call    bios_ivt_init
+        ; time of day from the RTC into the BDA tick count (DOS reads it)
+        call    rtc_init_ticks
+
         ; real timer ISR is now wired — safe to unmask IRQ0
         ldi     r11, #0xFE              ; clear bit 0 = unmask IRQ0 (timer)
         add     r10, r14, #PIC_MASTER_DATA
