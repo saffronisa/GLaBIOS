@@ -301,8 +301,12 @@ xbd_es_ok:
         ldi     r12, #0x12
         cmp     r20, r12
         beq     xbd_int12
+        ldi     r12, #0x15
+        cmp     r20, r12
+        beq     xbd_int15
 
         ; unsupported vector: AH = 86h, CF = 1
+xbd_unsupported:
         ldi     r12, #-65281            ; ~0xFF00
         and     r3, r3, r12
         ldi     r12, #0x8600
@@ -312,6 +316,170 @@ xbd_es_ok:
         or      r10, r10, r12
         wflags  r10
         bra     xbd_write_back
+
+;----------------------------------------------------------------------------
+; INT 15h — the AT services DOS extenders (HIMEM, Windows) use for extended
+; memory, which is guest pages 11h+ (x86_guest_setup, X86_NPAGES):
+;   AH=88h   AX = KB above 1 MiB (HMA excluded: it is page 10h)
+;   AH=87h   block move: CX words, ES:SI -> GDT, source descriptor +10h,
+;            destination +18h (24-bit base at +2, bits 31:24 at +7); guest
+;            physical addresses, X86_WINDOW + address in our space
+;   AX=2400h/2401h/2403h  A20 off/on/supported: A20 is always on, AH=0 CF=0;
+;   AX=2402h AL=1 (on)
+;   AX=E801h AX=CX = KB 1-16 MiB, BX=DX=0
+; Anything else: the AH=86h/CF=1 fallback (keyboard intercept, waits, ...).
+;----------------------------------------------------------------------------
+xbd_int15:
+        shr     r10, r3, #8
+        and     r10, r10, #0xFF         ; AH
+        ldi     r12, #0x88
+        cmp     r10, r12
+        beq     xbd_15_88
+        ldi     r12, #0x87
+        cmp     r10, r12
+        beq     xbd_15_87
+        ldi     r12, #0x24
+        cmp     r10, r12
+        beq     xbd_15_24
+        and     r11, r3, #0xFFFF
+        ldiu    r12, #0xE801
+        cmp     r11, r12
+        beq     xbd_15_e801
+        bra     xbd_unsupported
+
+xbd_15_88:
+        call    xbd_ext_kb              ; r11 = KB
+        ldi     r12, #-65536
+        and     r3, r3, r12
+        or      r3, r3, r11
+        bra     xbd_15_ok
+
+xbd_15_e801:
+        call    xbd_ext_kb
+        ldi     r12, #-65536
+        and     r3, r3, r12
+        or      r3, r3, r11             ; AX = KB 1-16 MiB
+        and     r5, r5, r12
+        or      r5, r5, r11             ; CX = same
+        and     r4, r4, r12             ; BX = 0 (nothing above 16 MiB)
+        and     r6, r6, r12             ; DX = 0
+        bra     xbd_15_ok
+
+xbd_15_24:
+        and     r11, r3, #0xFF          ; AL
+        ldi     r12, #-65536
+        and     r3, r3, r12             ; AH = 0, AL = 0
+        ldi     r12, #2
+        cmp     r11, r12
+        bne     xbd_15_24_ok
+        or      r3, r3, #1              ; 2402h: A20 enabled
+xbd_15_24_ok:
+        bra     xbd_15_ok
+
+xbd_15_87:
+        push    r22
+        push    r23
+        push    r24
+        push    r25
+        ldiu    r10, #X86_GUEST_READY
+        ld.8    r10, [r10]
+        cmp     r10, r0
+        beq     xbd_15_87_bad           ; legacy copy mode: no extended memory
+        and     r10, r7, #0xFFFF
+        add     r10, r10, r9            ; GDT (r9 = X86_WINDOW + ES base)
+        ld.8    r22, [r10 + 0x12]       ; source base
+        ld.8    r11, [r10 + 0x13]
+        shl     r11, r11, #8
+        or      r22, r22, r11
+        ld.8    r11, [r10 + 0x14]
+        shl     r11, r11, #16
+        or      r22, r22, r11
+        ld.8    r11, [r10 + 0x17]
+        shl     r11, r11, #24
+        or      r22, r22, r11
+        ld.8    r23, [r10 + 0x1A]       ; destination base
+        ld.8    r11, [r10 + 0x1B]
+        shl     r11, r11, #8
+        or      r23, r23, r11
+        ld.8    r11, [r10 + 0x1C]
+        shl     r11, r11, #16
+        or      r23, r23, r11
+        ld.8    r11, [r10 + 0x1F]
+        shl     r11, r11, #24
+        or      r23, r23, r11
+        and     r24, r5, #0xFFFF
+        shl     r24, r24, #1            ; bytes
+        ldiu    r10, #X86_NPAGES        ; limit = pages * 64 KiB
+        ld.16   r25, [r10]
+        shl     r25, r25, #16
+        add     r10, r22, r24
+        cmp     r25, r10
+        blt     xbd_15_87_bad
+        add     r10, r23, r24
+        cmp     r25, r10
+        blt     xbd_15_87_bad
+        ldiu    r10, #0
+        ldiuh   r10, #X86_WINDOW_HI
+        add     r22, r22, r10
+        add     r23, r23, r10
+xbd_15_87_copy:
+        cmp     r24, r0
+        beq     xbd_15_87_done
+        ld.8    r11, [r22]
+        st.8    [r23], r11
+        add     r22, r22, #1
+        add     r23, r23, #1
+        sub     r24, r24, #1
+        bra     xbd_15_87_copy
+xbd_15_87_done:
+        pop     r25
+        pop     r24
+        pop     r23
+        pop     r22
+        ldi     r12, #-65281            ; AH = 0
+        and     r3, r3, r12
+        bra     xbd_15_ok
+xbd_15_87_bad:
+        pop     r25
+        pop     r24
+        pop     r23
+        pop     r22
+        ldi     r12, #-65281
+        and     r3, r3, r12
+        ldi     r12, #0x0200            ; AH = 02h (exception during the move)
+        or      r3, r3, r12
+        rflags  r10
+        ldiu    r12, #0x4000            ; CF = 1
+        or      r10, r10, r12
+        wflags  r10
+        bra     xbd_write_back
+
+xbd_15_ok:
+        rflags  r10
+        ldi     r12, #-16385            ; ~0x4000: CF = 0
+        and     r10, r10, r12
+        wflags  r10
+        bra     xbd_write_back
+
+; r11 = extended memory in KB: (X86_NPAGES - 17) * 64, 0 in legacy mode
+xbd_ext_kb:
+        ldi     r11, #0
+        ldiu    r10, #X86_GUEST_READY
+        ld.8    r10, [r10]
+        cmp     r10, r0
+        beq     xbd_ext_kb_done
+        ldiu    r10, #X86_NPAGES
+        ld.16   r11, [r10]
+        ldi     r10, #X86_GUEST_PAGES
+        cmp     r11, r10
+        bge     xbd_ext_kb_some
+        ldi     r11, #0
+        bra     xbd_ext_kb_done
+xbd_ext_kb_some:
+        sub     r11, r11, r10
+        shl     r11, r11, #6
+xbd_ext_kb_done:
+        ret
 
 ; INT 11h (equipment list) / INT 12h (memory size): AX = BDA word.  They have
 ; no error return, so the AH=86h fallback would hand DOS a garbage AX (IO.SYS
