@@ -235,11 +235,12 @@ bda_zero:
 
         ; init KB buffer pointers
         ldiu    r10, #BDA_KB_BUF_ST
-        ldi     r11, #(BDA_KB_BUF & 0xFFFF)
+        ldi     r11, #(BDA_KB_BUF - BDA_BASE)   ; offsets from 0040h, as on a PC (1Eh)
         st.16   [r10], r11
         ldiu    r10, #BDA_KB_BUF_EN
-        ldi     r11, #(BDA_KB_BUF_END & 0xFFFF)
+        ldi     r11, #(BDA_KB_BUF_END - BDA_BASE) ; 3Eh (was 43Eh: the ring sat at 81Eh)
         st.16   [r10], r11
+        ldi     r11, #(BDA_KB_BUF - BDA_BASE)   ; head = tail = start (was end: 0040:003E)
         ldiu    r10, #BDA_KB_BUF_HD
         st.16   [r10], r11
         ldiu    r10, #BDA_KB_BUF_TL

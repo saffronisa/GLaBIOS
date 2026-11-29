@@ -176,13 +176,20 @@ kbc_have_start:
 ; Clobbers: r10, r11, r12
 ;----------------------------------------------------------------------------;
 kb_buf_put:
-        ; tail → r12, compute next (tail+2 with wrap)
+        ; The ring lives in the BDA at KB_BDA_BASE: the BIOS's own (0), or the
+        ; x86 guest's while one runs (X86_WINDOW), so programs that read
+        ; 0040:001A-003D directly (QBasic/EDIT on an AT) see the same keys as
+        ; INT 16h.
+        push    r13
+        ldiu    r13, #KB_BDA_BASE
+        ld.64   r13, [r13]
+        ; tail -> r12, compute next (tail+2 with wrap)
         ldi     r10, #BDA_KB_BUF_TL
+        add     r10, r10, r13
         ld.16   r12, [r10]          ; r12 = current tail offset
-
         add     r11, r12, #2        ; candidate next
-        ; read end pointer
         ldi     r10, #BDA_KB_BUF_EN
+        add     r10, r10, r13
         ld.16   r10, [r10]
         cmp     r10, r0
         bne     kbp_have_end
@@ -190,84 +197,91 @@ kb_buf_put:
 kbp_have_end:
         cmp     r11, r10
         blt     kbp_no_wrap
-        ; wrap to start
-        ldi     r10, #BDA_KB_BUF_ST
+        ldi     r10, #BDA_KB_BUF_ST ; wrap to start
+        add     r10, r10, r13
         ld.16   r11, [r10]
         cmp     r11, r0
-        bne     kbp_no_wrap_st
+        bne     kbp_no_wrap
         ldi     r11, #KB_BUF_OFF_ST
-kbp_no_wrap_st:
 kbp_no_wrap:
-        ; check full: next == head?
+        ; full: next == head -> discard (ZF=1)
         ldi     r10, #BDA_KB_BUF_HD
+        add     r10, r10, r13
         ld.16   r10, [r10]
         cmp     r11, r10
-        beq     kbp_full            ; ZF=1 → discard
-
-        ; store at tail: absolute address = BDA_BASE + tail_offset
-        ldi     r10, #BDA_BASE
-        add     r10, r10, r12       ; abs address of tail slot
+        beq     kbp_full
+        ldi     r10, #BDA_BASE      ; store at tail
+        add     r10, r10, r12
+        add     r10, r10, r13
         st.16   [r10], r5
-
-        ; advance tail
-        ldi     r10, #BDA_KB_BUF_TL
+        ldi     r10, #BDA_KB_BUF_TL ; advance tail
+        add     r10, r10, r13
         st.16   [r10], r11
-
-        ; ensure ZF=0 for caller success indication
-        cmp     r0, r0              ; ZF=1 always; use non-equal to clear ZF
-        ; rather: just ret; callers check explicit ZF only on kbp_full path
+        pop     r13
+        ldi     r10, #1
+        cmp     r10, r0             ; ZF=0: stored
         ret
-
 kbp_full:
-        ; ZF is already set from the cmp that found next==head
+        pop     r13
+        cmp     r0, r0              ; ZF=1: discarded
         ret
 
 ;----------------------------------------------------------------------------;
-; kb_buf_peek — read top entry without removing; ZF set if empty
+; kb_buf_peek -- read top entry without removing; ZF set if empty
 ;----------------------------------------------------------------------------;
 ; out: r5 = word (scan:ascii), ZF=1 if empty
 ; Clobbers: r10, r11
 ;----------------------------------------------------------------------------;
 kb_buf_peek:
+        push    r13
+        ldiu    r13, #KB_BDA_BASE
+        ld.64   r13, [r13]
         ldi     r10, #BDA_KB_BUF_HD
+        add     r10, r10, r13
         ld.16   r10, [r10]          ; r10 = head offset
         ldi     r11, #BDA_KB_BUF_TL
+        add     r11, r11, r13
         ld.16   r11, [r11]          ; r11 = tail offset
-        cmp     r10, r11            ; head == tail → empty (ZF=1)
+        cmp     r10, r11
         beq     kbpk_empty
-
         ldi     r5, #BDA_BASE
         add     r5, r5, r10
+        add     r5, r5, r13
         ld.16   r5, [r5]            ; r5 = buffer[head]
-        ; ZF=0 (cmp returned ne)
+        pop     r13
+        ldi     r10, #1
+        cmp     r10, r0             ; ZF=0
         ret
-
 kbpk_empty:
-        ; ZF=1 from the beq that fell through (cmp set ZF)
+        pop     r13
+        cmp     r0, r0              ; ZF=1
         ret
 
 ;----------------------------------------------------------------------------;
-; kb_buf_get — remove and return top entry; ZF set if empty
+; kb_buf_get -- remove and return top entry; ZF set if empty
 ;----------------------------------------------------------------------------;
 ; out: r5 = word (scan:ascii), ZF=1 if empty
 ; Clobbers: r10, r11, r12
 ;----------------------------------------------------------------------------;
 kb_buf_get:
+        push    r13
+        ldiu    r13, #KB_BDA_BASE
+        ld.64   r13, [r13]
         ldi     r10, #BDA_KB_BUF_HD
+        add     r10, r10, r13
         ld.16   r11, [r10]          ; r11 = head offset
         ldi     r12, #BDA_KB_BUF_TL
+        add     r12, r12, r13
         ld.16   r12, [r12]          ; r12 = tail offset
         cmp     r11, r12
         beq     kbg_empty
-
-        ; fetch from head
-        ldi     r5, #BDA_BASE
+        ldi     r5, #BDA_BASE       ; fetch from head
         add     r5, r5, r11
-        ld.16   r5, [r5]            ; r5 = buffer[head]
-
-        ; advance head with wrap
-        add     r11, r11, #2
+        add     r5, r5, r13
+        ld.16   r5, [r5]
+        add     r11, r11, #2        ; advance head with wrap
         ldi     r12, #BDA_KB_BUF_EN
+        add     r12, r12, r13
         ld.16   r12, [r12]
         cmp     r12, r0
         bne     kbg_have_end
@@ -276,6 +290,7 @@ kbg_have_end:
         cmp     r11, r12
         blt     kbg_no_wrap
         ldi     r12, #BDA_KB_BUF_ST
+        add     r12, r12, r13
         ld.16   r12, [r12]
         cmp     r12, r0
         bne     kbg_set_head
@@ -285,13 +300,15 @@ kbg_no_wrap:
         mov     r12, r11
 kbg_set_head:
         ldi     r10, #BDA_KB_BUF_HD
+        add     r10, r10, r13
         st.16   [r10], r12
-
-        ; ZF=0 guaranteed (cmp r11,r12 was not equal up top)
+        pop     r13
+        ldi     r10, #1
+        cmp     r10, r0             ; ZF=0
         ret
-
 kbg_empty:
-        ; ZF=1
+        pop     r13
+        cmp     r0, r0              ; ZF=1
         ret
 
 ;============================================================================;
@@ -344,14 +361,30 @@ ikbd_read_byte:
         cmp     r4, r10
         beq     ikbd_meep_done
 
-        ; -- x86 guest: it sees the same byte (IRQ1 + port 60h, x86accel.md s.14)
-        ldiu    r10, #X86_GUEST_READY
-        ld.8    r11, [r10]
-        cmp     r11, r0
-        beq     ikbd_no_guest_kbd
+        ; -- an x86 guest is running (keyboard ring in its BDA): the byte is
+        ;    the guest's -- its IRQ1 + port 60h (x86accel.md s.14).  Its INT
+        ;    09h chain does the rest: a program's own handler, or the BIOS one
+        ;    (the firmware's INT 09h service runs kbd_process), as on a PC.
+        ;    Translating here as well put every key in the ring twice.
+        ldiu    r10, #KB_BDA_BASE
+        ld.64   r10, [r10]
+        cmp     r10, r0
+        beq     ikbd_own
         ldiu    r10, #(X86ACCEL_BASE + X86ACCEL_KBD_DATA)
         st.32   [r10], r4
-ikbd_no_guest_kbd:
+        bra     ikbd_read_byte
+ikbd_own:
+        call    kbd_process
+        bra     ikbd_read_byte
+
+;----------------------------------------------------------------------------;
+; kbd_process -- translate one raw PS/2 Set 1 byte (r4) like INT 09h: shift
+; flags, ring entry (at KB_BDA_BASE), Ctrl-Break, Pause, Ctrl-Alt-Del.
+; Used by the keyboard ISR and by the x86 guest's BIOS INT 09h service.
+; Clobbers: r3-r6, r10-r12
+;----------------------------------------------------------------------------;
+kbd_process:
+        push    r1
 
         ; ── load flags into r3: low=FLAGS1, high=FLAGS2 ──────────────────────
         ldi     r10, #BDA_KB_FLAGS1
@@ -416,6 +449,18 @@ ikbd_fn_done:
         and     r10, r3, #KBF1_K1CT
         cmp     r10, r0
         beq     ikbd_is_num         ; Ctrl not held → skip
+
+        ; Ctrl-Alt-Del (make): warm reset.  Checked here, before the Alt path:
+        ; Del is a keypad key, and the Alt branch below used to queue it as
+        ; Alt-Del, so the reboot check further down was never reached.
+        and     r10, r3, #KBF1_K1AL
+        cmp     r10, r0
+        beq     ikbd_no_cad
+        ldi     r10, #SC_DEL
+        cmp     r4, r10             ; raw make code (a break has bit 7 set)
+        bne     ikbd_no_cad
+        jmp     bios_warm_reboot    ; no return
+ikbd_no_cad:
 
         ; Ctrl-Break: scan=0x46 (Scroll Lock doubles as Break)
         ldi     r10, #SC_BREAK
@@ -664,17 +709,7 @@ ikbd_ctrl_alt:
         cmp     r6, r10
         bne     ikbd_done           ; other Ctrl-Alt → discard
 
-        ldi     r10, #BDA_WARM_FLAG
-        ldi     r11, #WARM_BOOT
-        st.16   [r10], r11
-        ; jump to warm boot entry
-        ldiu    r10, #VECTOR_TABLE
-        add     r10, r10, #(0x19 * 8)  ; INT 19h reboot vector
-        ld.64   r10, [r10]
-        cmp     r10, r0
-        beq     ikbd_done
-        call    r10
-        bra     ikbd_done
+        jmp     bios_warm_reboot    ; warm reset: back through POST (no return)
 
         ;----------------------------------------------------------------------------;
         ; 7b. Check if currently in pause state — any non-modifier key clears it
@@ -823,22 +858,10 @@ ikbd_flag_write:
         st.8    [r10], r11
 
 ikbd_done:
-        bra     ikbd_read_byte      ; drain: process next byte if OBF still set
+        pop     r1                  ; end of kbd_process
+        ret
 
 ikbd_drain_done:
-        ; x86 guest: mirror the shift flags into its BDA (0040:0017/0018);
-        ; programs such as QBasic/EDIT read them there, not through INT 16h
-        ldiu    r10, #X86_GUEST_READY
-        ld.8    r11, [r10]
-        cmp     r11, r0
-        beq     ikbd_no_guest_flags
-        ldiu    r10, #BDA_KB_FLAGS1
-        ld.8    r11, [r10]
-        ld.8    r12, [r10 + 1]
-        ldiuh   r10, #X86_WINDOW_HI
-        st.8    [r10], r11
-        st.8    [r10 + 1], r12
-ikbd_no_guest_flags:
         pop     r1
         pop     r12
         pop     r11
@@ -1044,7 +1067,10 @@ i16_poll_ret:
         ret
 
 int_16_get_flags:
-        ldi     r10, #BDA_KB_FLAGS1
+        ldiu    r10, #KB_BDA_BASE       ; the flags of whoever owns the keyboard
+        ld.64   r10, [r10]
+        ldi     r11, #BDA_KB_FLAGS1
+        add     r10, r10, r11
         ld.8    r11, [r10]
         ldi     r12, #-256              ; ~0xFF
         and     r3, r3, r12
