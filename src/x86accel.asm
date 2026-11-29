@@ -312,6 +312,23 @@ xbd_ld_ax_go:
 ; (patching them from the Saffron FLAGS left a stray CF=1 behind).
 xbd_int10:
         call    INT_10_PROC
+        ; page-list mode: mirror the IBM video fields (0040:0049-0066) into
+        ; the guest's BDA -- programs read the mode there, not via AH=0Fh
+        ldiu    r10, #X86_GUEST_READY
+        ld.8    r11, [r10]
+        cmp     r11, r0
+        beq     xbd_write_regs
+        ldiu    r10, #BDA_VID_MODE
+        ldiu    r12, #(BDA_VID_COLOR + 1)
+xbd_vid_sync:
+        ld.8    r11, [r10]
+        push    r10
+        ldiuh   r10, #X86_WINDOW_HI
+        st.8    [r10], r11
+        pop     r10
+        add     r10, r10, #1
+        cmp     r10, r12
+        blt     xbd_vid_sync
         bra     xbd_write_regs
 xbd_int13:
         call    INT_13_PROC
