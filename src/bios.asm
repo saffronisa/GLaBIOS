@@ -388,7 +388,10 @@ KB_BDA_BASE     equ     0x00004258  ; u64: base added to the BDA keyboard ring (
 FDC_BOUNCE      equ     0x00004600  ; 512 B physical DMA bounce buffer (floppy)
 X86_WINDOW_HI   equ     0x001000    ; X86_WINDOW = 0x10_0000_0000 (bits 47:24, for ldiuh)
 X86_WINDOW_L1IX equ     0x80        ; L1 index of X86_WINDOW (VA >> 29)
-X86_GUEST_PAGES equ     17          ; guest 0x00000-0x10FFFF
+X86_GUEST_PAGES equ     17          ; guest 0x00000-0x10FFFF (first MiB + HMA)
+X86_GUEST_PAGES_MAX equ 0x80        ; with extended memory: up to 8 MiB of guest RAM
+X86_GPAGES_EXT  equ     0x00004800  ; (MAX-17) x u32: Saffron PA of guest pages 11h and up
+X86_NPAGES      equ     0x00004260  ; u16: guest pages set up (17 + extended); ext KB = (n-17)*64
 X86_GUEST_MEM_KB equ    636         ; guest BDA memory size (INT 12h)
 X86ACCEL_GPAGE_IDX equ  0x50        ; x86accel page-list registers (x86accel.md 13)
 X86ACCEL_GPAGE_PA  equ  0x54

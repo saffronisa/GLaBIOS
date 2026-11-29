@@ -262,7 +262,12 @@ xgs_page:
 xgs_alloc:
         call    page_alloc
         cmp     r5, r0
-        beq     xgs_fail
+        bne     xgs_alloc_ok
+        ldi     r10, #X86_GUEST_PAGES
+        cmp     r17, r10
+        bge     xgs_pages_done          ; extended memory: as much as there is
+        bra     xgs_fail
+xgs_alloc_ok:
         mov     r18, r5
         bra     xgs_map
 ;  Guest ROM page (F0000h-FFFFFh): an allocated page, zeroed, with what
@@ -348,6 +353,11 @@ xgs_unmapped:
 xgs_record:
         shl     r10, r17, #2
         ldiu    r11, #X86_GPAGES
+        ldi     r12, #X86_GUEST_PAGES
+        cmp     r17, r12
+        blt     xgs_rec_low
+        ldiu    r11, #(X86_GPAGES_EXT - X86_GUEST_PAGES * 4)   ; pages 11h+: second table
+xgs_rec_low:
         add     r10, r10, r11
         st.32   [r10], r18
         ldiu    r10, #(X86ACCEL_BASE + X86ACCEL_GPAGE_IDX)
@@ -355,9 +365,12 @@ xgs_record:
         ldiu    r10, #(X86ACCEL_BASE + X86ACCEL_GPAGE_PA)
         st.32   [r10], r18
         add     r17, r17, #1
-        ldi     r10, #X86_GUEST_PAGES
+        ldi     r10, #X86_GUEST_PAGES_MAX
         cmp     r17, r10
         blt     xgs_page
+xgs_pages_done:
+        ldiu    r10, #X86_NPAGES
+        st.16   [r10], r17              ; pages set up (INT 15h AH=88h: (n-17) * 64 KiB)
 
         ldiu    r10, #(X86ACCEL_BASE + X86ACCEL_GMAP_CTL)
         ldi     r11, #1
@@ -384,6 +397,21 @@ xgs_bda_copy:
         ldiu    r10, #BDA_MEM_SZ_KB
         ldiuh   r10, #X86_WINDOW_HI
         ldi     r11, #X86_GUEST_MEM_KB
+        st.16   [r10], r11
+        ; COM1 = 3F8h, one serial port in the equipment word (bits 11:9): the
+        ; x86 card's own UART with the serial mouse (x86accel.md §14) — the
+        ; host's COM ports are not passed to the guest.
+        ldiu    r10, #BDA_BASE
+        ldiuh   r10, #X86_WINDOW_HI
+        ldiu    r11, #0x3F8
+        st.16   [r10], r11              ; 0040:0000 COM1 base
+        ldiu    r10, #BDA_EQUIP_FLAGS
+        ldiuh   r10, #X86_WINDOW_HI
+        ld.16   r11, [r10]
+        ldiu    r12, #0xF1FF
+        and     r11, r11, r12
+        ldiu    r12, #0x0200
+        or      r11, r11, r12
         st.16   [r10], r11
         ldi     r5, #0
         bra     xgs_done
