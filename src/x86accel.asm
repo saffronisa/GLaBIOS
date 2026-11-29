@@ -149,6 +149,17 @@ x86accel_invoke_bios:
         push    r1
         push    r5
 
+        ; while the guest runs, the keyboard ring is the guest's BDA buffer
+        ldiu    r10, #X86_GUEST_READY
+        ld.8    r11, [r10]
+        cmp     r11, r0
+        beq     xaib_kb_own
+        ldiu    r11, #0
+        ldiuh   r11, #X86_WINDOW_HI
+        ldiu    r10, #KB_BDA_BASE
+        st.64   [r10], r11
+xaib_kb_own:
+
         call    x86accel_ctx_write
 
         fence
@@ -168,12 +179,21 @@ xaib_poll:
         cmp     r12, r0
         bne     xaib_handle_int
 
+        ; -- guest asked for a machine reset (port 64h FEh, port 92h, triple fault)
+        ldi     r12, #X86ACCEL_ST_RESET
+        and     r12, r11, r12
+        cmp     r12, r0
+        bne     xaib_reset
+
         ; ── check HALTED or FAULT ────────────────────────────────────────────
         ldi     r12, #X86ACCEL_ST_DONE
         and     r12, r11, r12
         cmp     r12, r0
         beq     xaib_poll
 
+        ; done: keyboard ring back to the BIOS's own BDA
+        ldiu    r12, #KB_BDA_BASE
+        st.64   [r12], r0
         ; done — save STATUS, read back regs
         ld.32   r12, [r10]
         fence
@@ -193,6 +213,9 @@ xaib_fault:
         mov     r5, r12
         pop     r1
         ret
+
+xaib_reset:
+        jmp     bios_warm_reboot        ; no return
 
 xaib_handle_int:
         ; Guest is paused.  Read intercepted INT vector from FAULT_VECTOR.
@@ -269,6 +292,9 @@ xbd_es_ok:
         ldi     r12, #0x1A
         cmp     r20, r12
         beq     xbd_int1a
+        ldi     r12, #0x09
+        cmp     r20, r12
+        beq     xbd_int09
         ldi     r12, #0x11
         cmp     r20, r12
         beq     xbd_int11
@@ -310,6 +336,66 @@ xbd_ld_ax_go:
 
 ; INT 10h has no error return: the caller's FLAGS come back untouched
 ; (patching them from the Saffron FLAGS left a stray CF=1 behind).
+; INT 09h, the guest's BIOS keyboard handler (its IVT default; a program's
+; handler may chain here or replace it): translate the byte the guest's IRQ1
+; latched for port 60h into its BDA -- flags in, kbd_process, flags out.
+; Guest registers are left alone.  Legacy copy mode: the keyboard ISR did it.
+xbd_int09:
+        ldiu    r10, #X86_GUEST_READY
+        ld.8    r11, [r10]
+        cmp     r11, r0
+        beq     xbd_done
+        ldiu    r10, #(X86ACCEL_BASE + X86ACCEL_KBD_DATA)
+        ld.32   r4, [r10]               ; the latched byte
+        and     r4, r4, #0xFF
+        ldiu    r10, #(BDA_BASE + 0x17)
+        ldiuh   r10, #X86_WINDOW_HI
+        ld.8    r11, [r10]
+        ldiu    r10, #(BDA_BASE + 0x17)
+        st.8    [r10], r11
+        ldiu    r10, #(BDA_BASE + 0x18)
+        ldiuh   r10, #X86_WINDOW_HI
+        ld.8    r11, [r10]
+        ldiu    r10, #(BDA_BASE + 0x18)
+        st.8    [r10], r11
+        ldiu    r10, #(BDA_BASE + 0x19)
+        ldiuh   r10, #X86_WINDOW_HI
+        ld.8    r11, [r10]
+        ldiu    r10, #(BDA_BASE + 0x19)
+        st.8    [r10], r11
+        ldiu    r10, #(BDA_BASE + 0x96)
+        ldiuh   r10, #X86_WINDOW_HI
+        ld.8    r11, [r10]
+        ldiu    r10, #(BDA_BASE + 0x96)
+        st.8    [r10], r11
+        ldiu    r10, #(BDA_BASE + 0x97)
+        ldiuh   r10, #X86_WINDOW_HI
+        ld.8    r11, [r10]
+        ldiu    r10, #(BDA_BASE + 0x97)
+        st.8    [r10], r11
+        call    kbd_process
+        ldiu    r10, #(BDA_BASE + 0x17)
+        ld.8    r11, [r10]
+        ldiuh   r10, #X86_WINDOW_HI
+        st.8    [r10], r11
+        ldiu    r10, #(BDA_BASE + 0x18)
+        ld.8    r11, [r10]
+        ldiuh   r10, #X86_WINDOW_HI
+        st.8    [r10], r11
+        ldiu    r10, #(BDA_BASE + 0x19)
+        ld.8    r11, [r10]
+        ldiuh   r10, #X86_WINDOW_HI
+        st.8    [r10], r11
+        ldiu    r10, #(BDA_BASE + 0x96)
+        ld.8    r11, [r10]
+        ldiuh   r10, #X86_WINDOW_HI
+        st.8    [r10], r11
+        ldiu    r10, #(BDA_BASE + 0x97)
+        ld.8    r11, [r10]
+        ldiuh   r10, #X86_WINDOW_HI
+        st.8    [r10], r11
+        bra     xbd_done
+
 xbd_int10:
         call    INT_10_PROC
         ; page-list mode: mirror the IBM video fields (0040:0049-0066) into
@@ -336,7 +422,46 @@ xbd_int13:
 xbd_int14:
         call    INT_14_PROC
         bra     xbd_write_back
+; INT 16h for a guest in page-list mode: AH=00h/10h with an empty ring does
+; not wait here -- the guest's keyboard IRQ can't be delivered while it is
+; paused in a BIOS call.  The return IP is moved back over its INT 16h
+; (CD 16) instead: the guest re-executes it, taking pending IRQs in between,
+; like a PC's INT 16h waiting with interrupts on.
 xbd_int16:
+        ldiu    r10, #X86_GUEST_READY
+        ld.8    r11, [r10]
+        cmp     r11, r0
+        beq     xbd_int16_bios
+        shr     r11, r3, #8
+        and     r11, r11, #0xEE         ; AH: 00h/01h/10h/11h -> 00h
+        cmp     r11, r0
+        bne     xbd_int16_bios          ; not a read / peek
+        push    r5                      ; r5 = guest ECX; kb_buf_peek returns the key in r5
+        call    kb_buf_peek             ; ZF=1: empty
+        pop     r5
+        bne     xbd_int16_bios          ; a key is there
+        ; empty: the guest waits for a key -- tell the card (the next byte
+        ; may nest into a running IRQ1 handler; QBasic waits inside its own)
+        ldiu    r12, #(X86ACCEL_BASE + X86ACCEL_IRQ_EOI)
+        ldiu    r11, #0x100
+        st.32   [r12], r11
+        shr     r11, r3, #8
+        and     r11, r11, #0xEF
+        cmp     r11, r0
+        bne     xbd_int16_bios          ; AH=01h/11h: ZF=1 via INT_16_PROC
+        ld.32   r10, [r21 + 0x44]       ; AH=00h/10h: SS base
+        ld.32   r11, [r21 + 0x20]       ; ESP
+        and     r11, r11, #0xFFFF
+        add     r10, r10, r11           ; guest SS:SP = return IP of the INT
+        ldiuh   r10, #X86_WINDOW_HI
+        ld.16   r11, [r10]
+        sub     r11, r11, #2
+        st.16   [r10], r11
+        ld.16   r11, [r10 + 4]          ; FLAGS: IF on, as a PC's INT 16h does
+        or      r11, r11, #0x200        ; STI while it waits (callers often
+        st.16   [r10 + 4], r11          ; poll with CLI: no IRQ, no key, ever)
+        bra     xbd_done                ; registers untouched
+xbd_int16_bios:
         call    INT_16_PROC
         bra     xbd_write_back
 ; INT 1Ah AH=00h/01h in page-list mode: the guest's own tick count (guest

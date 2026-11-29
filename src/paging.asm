@@ -67,6 +67,8 @@ pgi_done:
         ; the new page tables -> page fault on the next boot).
         ldiu    r10, #X86_GUEST_READY
         st.8    [r10], r0
+        ldiu    r10, #KB_BDA_BASE       ; keyboard ring: the BIOS's own BDA
+        st.64   [r10], r0
         pop     r13
         ret
 
@@ -246,6 +248,9 @@ xgs_page:
         ldi     r10, #0x0C
         cmp     r17, r10
         blt     xgs_vram                ; 0x0A–0x0B: CGA VRAM
+        ldi     r10, #0x0F
+        cmp     r17, r10
+        beq     xgs_rom                 ; 0x0F: the guest's ROM page
         ldi     r10, #0x10
         cmp     r17, r10
         blt     xgs_unmapped            ; 0x0C–0x0F: ROM space, left empty
@@ -255,6 +260,45 @@ xgs_alloc:
         beq     xgs_fail
         mov     r18, r5
         bra     xgs_map
+;  Guest ROM page (F0000h-FFFFFh): an allocated page, zeroed, with what
+;  programs look for in an AT BIOS: the reset vector at FFFF0h (mov al,FEh /
+;  out 64h,al / hlt: a keyboard-controller reset, which the card reports as
+;  RESET_REQ so the BIOS warm-boots), the BIOS date at FFFF5h and model byte
+;  FCh (AT) at FFFFEh.  JMP FFFF:0000 reboots; CheckIt no longer says "XT".
+xgs_rom:
+        call    page_alloc
+        cmp     r5, r0
+        beq     xgs_fail
+        mov     r18, r5
+        ldiu    r10, #0xFFF0
+        add     r10, r10, r18
+        ldi     r11, #0xB0
+        st.8    [r10], r11              ; mov al, FEh
+        ldi     r11, #0xFE
+        st.8    [r10 + 1], r11
+        ldi     r11, #0xE6
+        st.8    [r10 + 2], r11          ; out 64h, al
+        ldi     r11, #0x64
+        st.8    [r10 + 3], r11
+        ldi     r11, #0xF4
+        st.8    [r10 + 4], r11          ; hlt
+        ldiu    r11, #REL_DATE          ; "MM/DD/YY" at FFFF5h
+        ldi     r12, #0
+xgs_rom_date:
+        ld.8    r5, [r11]
+        st.8    [r10 + 5], r5
+        add     r10, r10, #1
+        add     r11, r11, #1
+        add     r12, r12, #1
+        ldi     r5, #8
+        cmp     r12, r5
+        blt     xgs_rom_date
+        ldiu    r10, #0xFFFE
+        add     r10, r10, r18
+        ldi     r11, #0xFC              ; model: AT
+        st.8    [r10], r11
+        bra     xgs_map
+
 xgs_vram:
         ; A CGA machine: no EGA/VGA memory at A0000h, and the B0000h page is
         ; shaped like a CGA for the guest (card value GPAGE_CGA: B0000h-B7FFFh

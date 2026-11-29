@@ -439,6 +439,36 @@ int08_no_guest:
         ret
 
 ;----------------------------------------------------------------------------;
+; bios_warm_reboot -- Ctrl-Alt-Del / a guest's reset request: start over
+;
+; As a PC does on a warm reset: warm-boot flag 1234h at 0040:0072, then back
+; through POST to the boot menu.  The x86 card is hard-reset (a guest that is
+; mid-run is stopped) and the MMU switched off, so POST starts from the state
+; it expects.  (Ctrl-Alt-Del used to call INT 19h from inside the keyboard
+; ISR with the guest still on the card; the boot attempt failed and the
+; machine fell into ROM BASIC.)  Does not return.
+;----------------------------------------------------------------------------;
+bios_warm_reboot:
+        rflags  r12
+        ldi     r13, #1
+        shl     r13, r13, #30           ; SAFFRON_FLAG_IE
+        or      r12, r12, r13
+        xor     r12, r12, r13
+        wflags  r12                     ; interrupts off
+        ldi     r10, #BDA_WARM_FLAG
+        ldi     r11, #WARM_BOOT
+        st.16   [r10], r11
+        ldiu    r10, #KB_BDA_BASE
+        st.64   [r10], r0               ; keyboard ring: the BIOS's own BDA
+        ldiu    r10, #X86ACCEL_BASE
+        ldi     r11, #X86ACCEL_CTL_RESET
+        st.32   [r10], r11              ; stop the x86 guest, card to power-on state
+        ldiu    r10, #(MMU_BASE + MMU_CTRL_OFF)
+        st.64   [r10], r0               ; translation off (identity map: PC unaffected)
+        tlbi    r0
+        jmp     POWER_ON
+
+;----------------------------------------------------------------------------;
 ; rtc_init_ticks -- BDA tick count = the RTC's time of day, as a PC BIOS sets
 ; it at POST: DOS takes its time of day from the tick count (it showed
 ; 12:01 am after every boot while POST left the count at 0).

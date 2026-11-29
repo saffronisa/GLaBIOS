@@ -340,6 +340,7 @@ X86ACCEL_ST_HALTED    equ   0x02
 X86ACCEL_ST_FAULT     equ   0x3C    ; any fault bit (bits 2-5)
 X86ACCEL_ST_INT       equ   0x40    ; INT_PENDING: guest paused at software INT
 X86ACCEL_ST_DONE      equ   0x3E    ; HALTED or any fault (poll mask)
+X86ACCEL_ST_RESET     equ   0x80    ; RESET_REQ: the guest asked for a machine reset
 
 ; X86GuestCtx: 64-byte struct in RAM at X86CTX_ADDR
 X86CTX_ADDR     equ     0x00004000  ; flat RAM addr (clear of BAS/stack/MBR)
@@ -383,6 +384,7 @@ X86_GPAGES      equ     0x00004200  ; 17 x u32: Saffron PA backing each x86 gues
 X86_GUEST_READY equ     0x00004248  ; u8: 1 once the guest page list is set up
 ATA_HD_MAP      equ     0x00004250  ; 2 x u8: IDE slot of BIOS disk 80h / 81h (POST)
 ATA_CD_SLOT     equ     0x00004252  ; u8: IDE slot of the ATAPI CD-ROM, FFh = none
+KB_BDA_BASE     equ     0x00004258  ; u64: base added to the BDA keyboard ring (0, or the x86 guest's window)
 FDC_BOUNCE      equ     0x00004600  ; 512 B physical DMA bounce buffer (floppy)
 X86_WINDOW_HI   equ     0x001000    ; X86_WINDOW = 0x10_0000_0000 (bits 47:24, for ldiuh)
 X86_WINDOW_L1IX equ     0x80        ; L1 index of X86_WINDOW (VA >> 29)
@@ -393,6 +395,7 @@ X86ACCEL_GPAGE_PA  equ  0x54
 X86ACCEL_GMAP_CTL  equ  0x58
 X86ACCEL_IRQ_RAISE equ  0x5C        ; W: bit n raises guest ISA IRQ n (docs/x86accel.md §14)
 X86ACCEL_KBD_DATA  equ  0x60        ; W: keyboard byte for the guest: IRQ1 + port 60h (x86accel.md s.14)
+X86ACCEL_IRQ_EOI   equ  0x68        ; W: bit 8 = the guest waits for a key (INT 16h, empty buffer)
 PTE_V           equ     0x01
 PTE_RWX         equ     0x0F        ; V | R | W | X
 PTE_RW          equ     0x07        ; V | R | W
