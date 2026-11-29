@@ -307,6 +307,26 @@ xgs_rom_date:
         add     r10, r10, r18
         ldi     r11, #0xFC              ; model: AT
         st.8    [r10], r11
+        ; INT 15h AH=C0h system configuration table at F000:E6F5 (IBM
+        ; location): length 8, model FCh, submodel 01h, BIOS revision 0,
+        ; feature 1 = 70h (second 8259, RTC, INT 09h calls INT 15h AH=4Fh),
+        ; features 2-5 = 0
+        ldiu    r10, #0xE6F5
+        add     r10, r10, r18
+        ldi     r11, #8
+        st.8    [r10], r11
+        st.8    [r10 + 1], r0
+        ldi     r11, #0xFC
+        st.8    [r10 + 2], r11
+        ldi     r11, #0x01
+        st.8    [r10 + 3], r11
+        st.8    [r10 + 4], r0
+        ldi     r11, #0x70
+        st.8    [r10 + 5], r11
+        st.8    [r10 + 6], r0
+        st.8    [r10 + 7], r0
+        st.8    [r10 + 8], r0
+        st.8    [r10 + 9], r0
         bra     xgs_map
 
 xgs_vram:
