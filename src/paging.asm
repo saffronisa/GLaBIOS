@@ -203,7 +203,9 @@ mmus_done:
 ; x86_guest_setup — give the x86 guest its own pages (docs/x86accel.md §13)
 ;----------------------------------------------------------------------------;
 ; First call: allocate a page for each guest page 0x00–0x09 and 0x10, make
-; 0x0B a CGA-shaped video page (GPAGE_CGA), leave 0x0A and 0x0C–0x0F unmapped; map them at
+; 0x0A–0x0B the VGA card's memory (GPAGE_VGA), 0x0C its option ROM
+; (GPAGE_VGAROM, if the card has one), 0x0F the guest ROM page, leave
+; 0x0D–0x0E unmapped; map them at
 ; X86_WINDOW in the BIOS address space and hand the list to x86accel
 ; (page-list mode).  Every call: (re)initialise the guest BDA from the BIOS
 ; BDA, with the memory size word at 636 KiB (keeps DOS off the INT stubs at
@@ -248,6 +250,9 @@ xgs_page:
         ldi     r10, #0x0C
         cmp     r17, r10
         blt     xgs_vram                ; 0x0A–0x0B: CGA VRAM
+        ldi     r10, #0x0C
+        cmp     r17, r10
+        beq     xgs_vgarom              ; 0x0C: the VGA card's option ROM
         ldi     r10, #0x0F
         cmp     r17, r10
         beq     xgs_rom                 ; 0x0F: the guest's ROM page
@@ -300,20 +305,35 @@ xgs_rom_date:
         bra     xgs_map
 
 xgs_vram:
-        ; A CGA machine: no EGA/VGA memory at A0000h, and the B0000h page is
-        ; shaped like a CGA for the guest (card value GPAGE_CGA: B0000h-B7FFFh
-        ; empty, the 16 KiB at B8000h mirrored at BC000h).  The BIOS window
-        ; still maps the real VRAM page.
-        ldi     r10, #0x0B
-        cmp     r17, r10
-        bne     xgs_unmapped
+        ; The VGA card's memory (card value GPAGE_VGA): the card maps its
+        ; linear window — B8000h/B0000h in text and CGA modes, A0000h in mode
+        ; 13h — and serves everything else (the planar modes) as MMIO, with
+        ; the VGA's write modes and latches.  The BIOS window maps the CPU
+        ; view (VGA-WIN, the same physical address).
         shl     r18, r17, #16
         or      r11, r18, #PTE_RW
         shl     r10, r17, #3
         add     r10, r10, r16
-        st.64   [r10], r11              ; window PTE -> VRAM page
+        st.64   [r10], r11              ; window PTE -> VGA CPU-view page
         ldiu    r18, #0xFFFFFE
-        ldiuh   r18, #0x0000FF          ; 0xFFFF_FFFE = GPAGE_CGA
+        ldiuh   r18, #0x0000FF          ; 0xFFFF_FFFE = GPAGE_VGA
+        bra     xgs_record
+xgs_vgarom:
+        ; C0000h: the VGA BIOS (option ROM, a writable shadow of it as on a
+        ; PC with shadow RAM), if the card has one; the guest runs its init
+        ; before the boot sector (x86_ibm_ctx_init).  Else unmapped.
+        add     r10, r14, #VGA_EXT_CTL
+        ld.8    r11, [r10]
+        and     r11, r11, #1
+        cmp     r11, r0
+        beq     xgs_unmapped
+        ldiu    r18, #0xF80000          ; VGA_ROM aperture
+        or      r11, r18, #PTE_MMIO
+        shl     r10, r17, #3
+        add     r10, r10, r16
+        st.64   [r10], r11              ; window PTE -> ROM shadow (uncached)
+        ldiu    r18, #0xFFFFFD
+        ldiuh   r18, #0x0000FF          ; 0xFFFF_FFFD = GPAGE_VGAROM
         bra     xgs_record
 xgs_map:
         ; window PTE: L2w[i] = PA | V R W

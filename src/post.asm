@@ -82,12 +82,10 @@ cpu_reg_pass:
         dmastart r3, r0, r0, #0         ; ch0 zero-init (r3 = completion flag)
 
 ;----------------------------------------------------------------------------;
-; [4] Disable CGA adapter (mode control = 0)
+; [4] Video: nothing to switch off — the VGA powers up in text mode 3 and
+;     bios_vid_init (below) programs it before anything is drawn.
 ;----------------------------------------------------------------------------;
 INIT_VIDEO:
-        ldi     r10, #CGA_CTRL
-        add     r10, r14, r10
-        st.8    [r10], r0               ; CGA_CTRL = 0 → video off
 
 ;----------------------------------------------------------------------------;
 ; [4B] Set PLATFORM_BASE into r14 (invariant from here on)

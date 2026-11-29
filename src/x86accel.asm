@@ -586,6 +586,60 @@ xici_zero:
         st.32   [r5 + CTX_EDX], r20
 
         ; All segment bases already zeroed (CS=DS=ES=SS=FS=GS=0)
+
+        ; VGA card with an option ROM (page-list mode, guest C0000h): start
+        ; the guest at a stub that does what a PC BIOS does with it during
+        ; POST — call the ROM's init, then set video mode 3 through the INT 10h
+        ; the ROM just hooked (SeaVGABIOS's init leaves the mode unset; its
+        ; INT 10h only works after a mode set) — then jumps to the boot sector:
+        ;   9F50:0000  push dx / call far C000:0003 / mov ax,3 / int 10h /
+        ;              pop dx / jmp far 0000:7C00
+        ; The ROM shadow is reloaded first (its init marks itself as done).
+        ldiu    r10, #X86_GUEST_READY
+        ld.8    r11, [r10]
+        cmp     r11, r0
+        beq     xici_done
+        add     r10, r14, #VGA_EXT_CTL
+        ld.8    r11, [r10]
+        and     r11, r11, #1
+        cmp     r11, r0
+        beq     xici_done
+        ldi     r11, #1
+        st.8    [r10], r11              ; reload the pristine ROM image
+        ldiu    r10, #VGA_BOOT_STUB
+        ldiuh   r10, #X86_WINDOW_HI
+        ldi     r11, #0x52
+        st.8    [r10], r11              ; push dx
+        ldi     r11, #0x9A
+        st.8    [r10 + 1], r11          ; call far
+        ldi     r11, #0x03
+        st.8    [r10 + 2], r11
+        st.8    [r10 + 3], r0           ;   offset 0003h
+        st.8    [r10 + 4], r0
+        ldi     r11, #0xC0
+        st.8    [r10 + 5], r11          ;   segment C000h
+        ldi     r11, #0xB8
+        st.8    [r10 + 6], r11          ; mov ax, 0003h
+        ldi     r11, #0x03
+        st.8    [r10 + 7], r11
+        st.8    [r10 + 8], r0
+        ldi     r11, #0xCD
+        st.8    [r10 + 9], r11          ; int 10h
+        ldi     r11, #0x10
+        st.8    [r10 + 10], r11
+        ldi     r11, #0x5A
+        st.8    [r10 + 11], r11         ; pop dx
+        ldi     r11, #0xEA
+        st.8    [r10 + 12], r11         ; jmp far
+        st.8    [r10 + 13], r0
+        ldi     r11, #0x7C
+        st.8    [r10 + 14], r11         ;   offset 7C00h
+        st.8    [r10 + 15], r0
+        st.8    [r10 + 16], r0          ;   segment 0000h
+        ldiu    r11, #VGA_BOOT_STUB
+        st.32   [r5 + CTX_CS_BASE], r11
+        st.32   [r5 + CTX_EIP], r0
+xici_done:
         ret
 
 ;============================================================================;
