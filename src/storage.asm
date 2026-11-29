@@ -1801,7 +1801,7 @@ fdc_read_sector:
 
         ; ── read 7 result bytes (ST0, ST1, ST2, C, H, R, N) ─────────────────
         call    fdc_fifo_read           ; ST0
-        mov     r10, r11                ; save ST0
+        mov     r23, r11                ; save ST0 (fdc_fifo_read clobbers r10)
         call    fdc_fifo_read           ; ST1 → r11 (error bits)
         mov     r24, r11                ; save ST1
         call    fdc_fifo_read           ; ST2 — discard
@@ -1810,8 +1810,11 @@ fdc_read_sector:
         call    fdc_fifo_read           ; R
         call    fdc_fifo_read           ; N
 
-        ; check ST0 IC bits (7:6): 00=normal end
-        and     r11, r10, #0xC0
+        ; check ST0 IC bits (7:6): 00=normal end.  (Until 2026-11-28 ST0
+        ; was kept in r10, which fdc_fifo_read overwrites with the port
+        ; address: every transfer took this error path and only returning
+        ; ST1 (0) as the status made it look like success.)
+        and     r11, r23, #0xC0
         cmp     r11, r0
         bne     fdc_rs_st1_error
 
@@ -1821,7 +1824,7 @@ fdc_read_sector:
         bra     fdc_rs_done
 
 fdc_rs_st1_error:
-        mov     r5, r24                 ; return ST1 error byte
+        call    fdc_st1_status          ; r5 = INT 13h status from ST1
         ldi     r10, #BDA_FD_LAST_OP
         st.8    [r10], r5
         bra     fdc_rs_done
@@ -1838,6 +1841,43 @@ fdc_rs_done:
         pop     r21
         pop     r20
         pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; fdc_st1_status -- 8272A ST1 error bits -> IBM INT 13h status code
+;----------------------------------------------------------------------------;
+; ST1 used to be returned as the status itself, so NW (not writable, 02h)
+; came back as AH=02h "address mark not found": DOS ScanDisk reported a
+; write-protected floppy as damaged sectors.
+; In:  r24 = ST1      Out: r5 = status      Clobbers: r11
+;   NW 02h -> 03h write protected     MA 01h -> 02h address mark not found
+;   ND 04h -> 04h sector not found    DE 20h -> 10h CRC error
+;   OR 10h -> 08h DMA overrun         EN 80h -> 04h sector not found
+;   none   -> 20h controller failure (abnormal ST0, no ST1 cause)
+;----------------------------------------------------------------------------;
+fdc_st1_status:
+        ldi     r5, #0x03
+        and     r11, r24, #0x02
+        cmp     r11, r0
+        bne     fst_done
+        ldi     r5, #0x02
+        and     r11, r24, #0x01
+        cmp     r11, r0
+        bne     fst_done
+        ldi     r5, #0x10
+        and     r11, r24, #0x20
+        cmp     r11, r0
+        bne     fst_done
+        ldi     r5, #0x08
+        and     r11, r24, #0x10
+        cmp     r11, r0
+        bne     fst_done
+        ldi     r5, #0x04
+        and     r11, r24, #0x84
+        cmp     r11, r0
+        bne     fst_done
+        ldi     r5, #0x20
+fst_done:
         ret
 
 ;----------------------------------------------------------------------------;
@@ -1903,7 +1943,7 @@ fdc_write_sector:
         call    fdc_wait_irq
 
         call    fdc_fifo_read           ; ST0
-        mov     r10, r11
+        mov     r23, r11                ; save ST0 (fdc_fifo_read clobbers r10)
         call    fdc_fifo_read           ; ST1
         mov     r24, r11
         call    fdc_fifo_read           ; ST2 — discard
@@ -1912,7 +1952,7 @@ fdc_write_sector:
         call    fdc_fifo_read           ; R
         call    fdc_fifo_read           ; N
 
-        and     r11, r10, #0xC0
+        and     r11, r23, #0xC0
         cmp     r11, r0
         bne     fdc_ws_st1_error
 
@@ -1922,7 +1962,7 @@ fdc_write_sector:
         bra     fdc_ws_done
 
 fdc_ws_st1_error:
-        mov     r5, r24
+        call    fdc_st1_status          ; r5 = INT 13h status (NW -> 03h write protected)
         ldi     r10, #BDA_FD_LAST_OP
         st.8    [r10], r5
         bra     fdc_ws_done
