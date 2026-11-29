@@ -200,8 +200,8 @@ mmus_done:
 ;----------------------------------------------------------------------------;
 ; x86_guest_setup — give the x86 guest its own pages (docs/x86accel.md §13)
 ;----------------------------------------------------------------------------;
-; First call: allocate a page for each guest page 0x00–0x09 and 0x10, back
-; 0x0A–0x0B with the CGA VRAM aperture, leave 0x0C–0x0F unmapped; map them at
+; First call: allocate a page for each guest page 0x00–0x09 and 0x10, make
+; 0x0B a CGA-shaped video page (GPAGE_CGA), leave 0x0A and 0x0C–0x0F unmapped; map them at
 ; X86_WINDOW in the BIOS address space and hand the list to x86accel
 ; (page-list mode).  Every call: (re)initialise the guest BDA from the BIOS
 ; BDA, with the memory size word at 636 KiB (keeps DOS off the INT stubs at
@@ -256,7 +256,21 @@ xgs_alloc:
         mov     r18, r5
         bra     xgs_map
 xgs_vram:
+        ; A CGA machine: no EGA/VGA memory at A0000h, and the B0000h page is
+        ; shaped like a CGA for the guest (card value GPAGE_CGA: B0000h-B7FFFh
+        ; empty, the 16 KiB at B8000h mirrored at BC000h).  The BIOS window
+        ; still maps the real VRAM page.
+        ldi     r10, #0x0B
+        cmp     r17, r10
+        bne     xgs_unmapped
         shl     r18, r17, #16
+        or      r11, r18, #PTE_RW
+        shl     r10, r17, #3
+        add     r10, r10, r16
+        st.64   [r10], r11              ; window PTE -> VRAM page
+        ldiu    r18, #0xFFFFFE
+        ldiuh   r18, #0x0000FF          ; 0xFFFF_FFFE = GPAGE_CGA
+        bra     xgs_record
 xgs_map:
         ; window PTE: L2w[i] = PA | V R W
         or      r11, r18, #PTE_RW
