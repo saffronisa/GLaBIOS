@@ -186,41 +186,32 @@ int10_iret:
 ; On Saffron: only modes 3 (CGA 80x25 col) and 0x40 (VESA) are meaningful.
 ;----------------------------------------------------------------------------;
 int10_0_setmode:
-        ; CGA/MDA modes 0–7 are clamped; VESA modes 0x40–0x43 pass through.
+        ; Only used when the VGA card has no option ROM (its own INT 10h
+        ; normally serves x86 guests).  Text modes become VGA mode 3, modes
+        ; 4/5/6 are the CGA graphics modes; VESA modes 40h–43h pass through.
         and     r10, r6, #0xFC
         ldi     r11, #0x40
         cmp     r10, r11
         beq     i0_vesa
         and     r5, r6, #7                  ; clamp to 0–7
-        ; CGA graphics: 4 = 320×200 colour, 5 = 320×200 grey, 6 = 640×200 2-colour
         ldi     r10, #4
         cmp     r5, r10
         blt     i0_text
         ldi     r10, #7
         cmp     r5, r10
         bge     i0_text
-        push    r5
-        call    bios_vid_setmode            ; renderer: CGA path (mode != 3)
-        pop     r5
-        call    bios_vid_init_gfx
+        call    bios_vid_init_gfx           ; 4 = 320×200 colour, 5 = grey, 6 = 640×200
         bra     int10_iret
 i0_text:
-        ldi     r5, #VID_MODE_TEXT80        ; text modes: 80×25 colour (mode 3)
-        bra     i0_have_mode
-i0_vesa:
-        mov     r5, r6
-i0_have_mode:
-        push    r5
-        call    bios_vid_setmode
-        pop     r5
-        ; update BDA video mode
-        ldi     r10, #BDA_VID_MODE
-        st.8    [r10], r5
-        ; re-init CGA registers for mode 3
-        call    bios_vid_init
-        ; clear screen with default attribute
+        call    bios_vid_init               ; VGA mode 3 + BDA
         ldi     r7, #0
         call    bios_vid_cls
+        bra     int10_iret
+i0_vesa:
+        mov     r5, r6
+        call    bios_vid_setmode            ; Saffron VESA framebuffer on display
+        ldi     r10, #BDA_VID_MODE
+        st.8    [r10], r6
         bra     int10_iret
 
 ;----------------------------------------------------------------------------;
@@ -232,21 +223,34 @@ int10_1_cursor_type:
         ldi     r10, #BDA_VID_CURS_TYPE
         st.16   [r10], r8
 
-        ; program CRTC registers 10 (start) and 11 (end)
+        ; CRTC 0Ah/0Bh.  Cursor emulation as on a VGA BIOS: CGA-style scan
+        ; lines (0–7, for 8-line cells) are doubled for the 16-line font, so
+        ; 06h/07h (underline) becomes 0Dh/0Eh.  Disable bits pass through.
         shr     r11, r8, #8                 ; CH = start scan
         and     r11, r11, #0xFF
+        and     r12, r8, #0xFF              ; CL = end scan
+        and     r3, r11, #0x60
+        cmp     r3, r0
+        bne     i1_program
+        ldi     r3, #8
+        cmp     r11, r3
+        bge     i1_program
+        cmp     r12, r3
+        bge     i1_program
+        shl     r11, r11, #1
+        add     r11, r11, #1
+        shl     r12, r12, #1
+i1_program:
         add     r10, r14, #CGA_IDX
         ldi     r3, #10
         st.8    [r10], r3
         add     r10, r14, #CGA_DATA
         st.8    [r10], r11
-
-        and     r11, r8, #0xFF              ; CL = end scan
         add     r10, r14, #CGA_IDX
         ldi     r3, #11
         st.8    [r10], r3
         add     r10, r14, #CGA_DATA
-        st.8    [r10], r11
+        st.8    [r10], r12
         bra     int10_iret
 
 ;----------------------------------------------------------------------------;
@@ -649,29 +653,74 @@ icw_empty:
 ; r6 = BL (color index)
 ;----------------------------------------------------------------------------;
 int10_b_palette:
+        ; On the VGA these are attribute-controller palette registers; the
+        ; BDA colour byte (0466h) keeps the CGA-style value.
+        push    r20
+        ldi     r20, #BDA_VID_COLOR
         shr     r10, r7, #8
         cmp     r10, r0
         bne     int10_b_pal1
-        ; BH=0: set border/background color in CGA_COLOR reg bits [3:0]
-        add     r10, r14, #CGA_COLOR
-        ld.8    r11, [r10]
+        ; BH=0: background/border colour BL (IRGB) → overscan, and colour 0
+        ; in the 320×200 modes.  ATC value: RGB in bits 0–2, intensity bit 4.
+        ld.8    r11, [r20]
         and     r11, r11, #0xF0
-        and     r12, r7, #0x0F              ; BL = colour
+        and     r12, r7, #0x0F
         or      r11, r11, r12
-        st.8    [r10], r11
-        bra     int10_iret
+        st.8    [r20], r11
+        and     r12, r7, #0x07
+        and     r3, r7, #0x08
+        shl     r3, r3, #1
+        or      r12, r12, r3
+        ldi     r11, #0x11
+        call    vga_atc_write               ; overscan
+        ldi     r10, #BDA_VID_MODE
+        ld.8    r10, [r10]
+        ldi     r3, #4
+        cmp     r10, r3
+        blt     int10_b_done
+        ldi     r3, #6
+        cmp     r10, r3
+        bge     int10_b_done
+        ldi     r11, #0
+        call    vga_atc_write               ; colour 0 (r12 still the value)
+        bra     int10_b_done
 int10_b_pal1:
-        ; BH=1: select CGA 4-color palette (bit 5 of CGA_COLOR)
-        add     r10, r14, #CGA_COLOR
-        ld.8    r11, [r10]
+        ; BH=1: palette BL&1 for colours 1–3: 0 = green/red/brown (2,4,6),
+        ; 1 = cyan/magenta/white (3,5,7); intensity from BDA colour bit 4.
+        ld.8    r11, [r20]
         and     r11, r11, #0xDF
-        and     r12, r7, #0xFF              ; BL = palette id
-        cmp     r12, r0
-        beq     int10_b_pal1_0
-        or      r11, r11, #0x20
-int10_b_pal1_0:
-        st.8    [r10], r11
+        and     r12, r7, #0x01
+        shl     r3, r12, #5
+        or      r11, r11, r3
+        st.8    [r20], r11
+        and     r3, r11, #0x10              ; intensity
+        add     r12, r12, #2                ; first colour: 2 or 3
+        or      r12, r12, r3
+        ldi     r11, #1
+int10_b_pal_loop:
+        call    vga_atc_write
+        add     r12, r12, #2
+        add     r11, r11, #1
+        ldi     r3, #4
+        cmp     r11, r3
+        blt     int10_b_pal_loop
+int10_b_done:
+        pop     r20
         bra     int10_iret
+
+;----------------------------------------------------------------------------;
+; vga_atc_write — attribute controller register r11 = r12, display kept on
+; Clobbers: r3, r10 (r11, r12 preserved)
+;----------------------------------------------------------------------------;
+vga_atc_write:
+        add     r10, r14, #VGA_STAT1
+        ld.8    r3, [r10]                   ; flip-flop → index
+        add     r10, r14, #VGA_ATC
+        st.8    [r10], r11
+        st.8    [r10], r12
+        ldi     r3, #0x20                   ; PAS: palette back to the display
+        st.8    [r10], r3
+        ret
 
 ;----------------------------------------------------------------------------;
 ; AH = 0Eh — Teletype Write (auto-advance cursor)
@@ -697,57 +746,18 @@ int10_f_getmode:                            ; out: r6 = mode, r7 = cols, r8 = pa
         bra     int10_iret
 
 ;----------------------------------------------------------------------------;
-; bios_vid_init — initialise CGA 80×25 text mode
+; bios_vid_init — VGA 80×25 text mode (mode 3)
 ;
-; Writes CRTC registers 0–11 from crtc_80x25_tab, sets CGA_CTRL=0x09 (80-col
-; text, blink enable), CGA_COLOR=0x00, updates BDA video fields.
+; VGA_MODE_SEL = 03h: the card loads the mode-3 registers, the 8×16 font
+; into plane 2 and the default palette, and clears the text page (Saffron
+; extension, docs/devices.md §4).  Then the BDA video fields.
 ; Called from POST and from INT_10_0 on mode set.
 ; Clobbers: r3, r10, r11, r12
 ;----------------------------------------------------------------------------;
 bios_vid_init:
-        ; disable CGA output while re-programming
-        add     r10, r14, #CGA_CTRL
-        st.8    [r10], r0
-
-        ; program CRTC registers 0–11
-        ldi     r12, #0                     ; register index
-        ldi     r11, #crtc_80x25_tab
-bvi_crtc:
-        ldi     r3, #12
-        cmp     r12, r3
-        bge     bvi_crtc_done
-        add     r10, r14, #CGA_IDX
-        st.8    [r10], r12                  ; select register
-        ld.8    r3, [r11]
-        add     r10, r14, #CGA_DATA
-        st.8    [r10], r3                   ; write value
-        add     r11, r11, #1
-        add     r12, r12, #1
-        bra     bvi_crtc
-bvi_crtc_done:
-
-        ; default cursor: scan lines 6–7 (block underscore)
-        add     r10, r14, #CGA_IDX
-        ldi     r3, #10
-        st.8    [r10], r3
-        add     r10, r14, #CGA_DATA
-        ldi     r3, #6
-        st.8    [r10], r3
-        add     r10, r14, #CGA_IDX
-        ldi     r3, #11
-        st.8    [r10], r3
-        add     r10, r14, #CGA_DATA
-        ldi     r3, #7
-        st.8    [r10], r3
-
-        ; enable CGA: 80-col text, blink
-        add     r10, r14, #CGA_CTRL
-        ldi     r11, #0x09
+        add     r10, r14, #VGA_MODE_SEL
+        ldi     r11, #VGA_MODE_CGA
         st.8    [r10], r11
-
-        ; color select register: black background, palette 0
-        add     r10, r14, #CGA_COLOR
-        st.8    [r10], r0
 
         ; update BDA video fields
         ldi     r10, #BDA_VID_MODE
@@ -767,48 +777,24 @@ bvi_crtc_done:
         st.16   [r10], r11
 
         ldi     r10, #BDA_VID_CURS_TYPE
-        ldi     r11, #0x0607               ; scan 6 start, 7 end
+        ldi     r11, #0x0607               ; CGA-style 6/7 (= VGA 0Dh/0Eh, INT 10h AH=01h)
         st.16   [r10], r11
         ret
 
 
 ;----------------------------------------------------------------------------;
-; bios_vid_init_gfx -- CGA graphics mode r5 (4, 5 or 6)
+; bios_vid_init_gfx -- CGA graphics mode r5 (4, 5 or 6) on the VGA
 ;
-; CRTC from crtc_gfx_tab, mode control 0Ah / 0Eh / 1Eh, colour select 30h
-; (320-wide: palette 1, bright) or 3Fh (640-wide: white foreground), the
-; 16 KiB regen buffer at B8000h cleared, and the BDA video fields set, so
-; INT 10h AH=0Fh reports the mode (Windows 3.0's CGA driver sets mode 6 and
-; checks; with every mode answered as 3 it retried and crashed).
+; VGA_MODE_SEL = r5: the card loads the IBM VGA registers for the mode with
+; the CGA palette and clears its memory; then the CGA-compatible BDA fields
+; (mode control 0Ah / 0Eh / 1Eh and colour select 30h / 3Fh, as a VGA BIOS
+; keeps them), so INT 10h AH=0Fh reports the mode (Windows 3.0's CGA driver
+; sets mode 6 and checks; with every mode answered as 3 it retried and crashed).
 ; Clobbers: r3, r10-r12
 ;----------------------------------------------------------------------------;
 bios_vid_init_gfx:
-        add     r10, r14, #CGA_CTRL
-        st.8    [r10], r0                   ; video off while reprogramming
-        ldi     r12, #0
-        ldiu    r11, #crtc_gfx_tab
-bvig_crtc:
-        ldi     r3, #12
-        cmp     r12, r3
-        bge     bvig_crtc_done
-        add     r10, r14, #CGA_IDX
-        st.8    [r10], r12
-        ld.8    r3, [r11]
-        add     r10, r14, #CGA_DATA
-        st.8    [r10], r3
-        add     r11, r11, #1
-        add     r12, r12, #1
-        bra     bvig_crtc
-bvig_crtc_done:
-        ; clear the 16 KiB regen buffer
-        ldiu    r10, #VRAM_BASE
-        ldi     r12, #2048
-bvig_clear:
-        st.64   [r10], r0
-        add     r10, r10, #8
-        sub     r12, r12, #1
-        cmp     r12, r0
-        bne     bvig_clear
+        add     r10, r14, #VGA_MODE_SEL
+        st.8    [r10], r5
         ; mode control / colour select / columns per mode
         ldi     r11, #0x0A                  ; 4: graphics, colour, video on
         ldi     r12, #0x30
@@ -825,10 +811,6 @@ bvig_not5:
         ldi     r12, #0x3F
         ldi     r3, #80
 bvig_regs:
-        add     r10, r14, #CGA_COLOR
-        st.8    [r10], r12
-        add     r10, r14, #CGA_CTRL
-        st.8    [r10], r11
         ldi     r10, #BDA_VID_MODE_REG
         st.8    [r10], r11
         ldi     r10, #BDA_VID_COLOR
@@ -849,29 +831,7 @@ bvig_regs:
         st.8    [r10 + 1], r0
         ret
 
-; CRTC registers 0-11 for the CGA graphics modes (IBM values, modes 4/5/6)
-crtc_gfx_tab:
-        db    0x38, 0x28, 0x2D, 0x0A, 0x7F, 0x06, 0x64, 0x70, 0x02, 0x01, 0x06, 0x07
-
         align   5               ; bundle boundary (code after data)
-;----------------------------------------------------------------------------;
-; CRTC register values for 80×25 CGA text mode
-; Registers 0–11 (12 bytes): same as IBM PC CGA 80-col mode 3
-;----------------------------------------------------------------------------;
-crtc_80x25_tab:
-        db    0x71    ; R0  Horizontal Total
-        db    0x50    ; R1  Horizontal Displayed
-        db    0x5A    ; R2  HSync Position
-        db    0x0A    ; R3  HSync Width
-        db    0x1F    ; R4  Vertical Total
-        db    0x06    ; R5  Vertical Adjust
-        db    0x19    ; R6  Vertical Displayed
-        db    0x1C    ; R7  VSync Position
-        db    0x02    ; R8  Interlace
-        db    0x07    ; R9  Max Scan Line
-        db    0x06    ; R10 Cursor Start
-        db    0x07    ; R11 Cursor End
-
 ;----------------------------------------------------------------------------;
 ; bios_vid_scroll — scroll CGA text screen up by one row (full screen)
 ;

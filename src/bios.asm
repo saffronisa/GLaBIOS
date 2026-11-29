@@ -415,6 +415,11 @@ BLIT_CMD        equ     0x120
 BLIT_FILL       equ     0x130
 VGA_MODE_CGA    equ     0x03
 VGA_MODE_VESA   equ     0x40
+; IBM VGA (yardland/src/devices/vga.hpp, docs/devices.md 4)
+VGA_EXT_CTL     equ     0x3D1       ; Saffron: read bit 0 = option ROM present; write 1 = reload it
+VGA_ATC         equ     0x3C0       ; attribute controller index/data
+VGA_STAT1       equ     0x3DA       ; input status 1 (read resets the 3C0h flip-flop)
+VGA_BOOT_STUB   equ     0x9F500     ; guest: runs the VGA BIOS's init, then the boot sector
 
 
 ;----------------------------------------------------------------------------;
