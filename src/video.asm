@@ -1701,8 +1701,8 @@ str_menu_title:
 str_menu_help:
         asciiz  "  Up/Down: navigate   Enter: boot   Esc: ROM BASIC"
 
-str_boot_mbr:   asciiz  "HDD - MBR  drive "
-str_boot_gpt:   asciiz  "HDD - GPT  drive "
+str_boot_mbr:   asciiz  "HDD - MBR "
+str_boot_gpt:   asciiz  "HDD - GPT "
 str_boot_fdd:   asciiz  "Floppy "
 str_boot_rom:   asciiz  "Option ROM"
 str_boot_drive: asciiz  " drive "
