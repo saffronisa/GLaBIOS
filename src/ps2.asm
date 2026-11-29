@@ -353,8 +353,19 @@ ikbd_read_byte:
         beq     ikbd_drain_done
 
         ; ── read scan code ───────────────────────────────────────────────────
+        add     r10, r14, #PS2_STAT
+        ld.8    r11, [r10]          ; status again: MOBF tells whose byte it is
         add     r10, r14, #PS2_DATA
         ld.8    r4, [r10]           ; r4 = raw scan code (may have bit 7 set)
+
+        ; -- a mouse byte ahead of the key (MOBF, status bit 5): the 8042 has
+        ;    one output buffer for both devices, so it is the mouse's
+        and     r11, r11, #0x20
+        cmp     r11, r0
+        beq     ikbd_not_mouse
+        call    mouse_byte
+        bra     ikbd_read_byte
+ikbd_not_mouse:
 
         ; ── 0xFF overrun / detection error ───────────────────────────────────
         ldi     r10, #PS2_OVERRUN
@@ -1431,3 +1442,159 @@ SCANCODE_TABLE:
         db    '.', 0x00
         ; 54H — SysReq (unused)
         db    0x00, 0x00
+
+;============================================================================;
+;
+;                   * * *  P S / 2   M O U S E  * * *
+;
+;============================================================================;
+; The BIOS's own pointer (Setup).  The 8042 delivers mouse bytes on IRQ12
+; with MOBF (status bit 5) set; irq_mouse_handler and the keyboard ISR both
+; hand them to mouse_byte, which assembles 3-byte packets into MS_X/MS_Y
+; (clamped to the 640x480 screen) and MS_BTN, and sets MS_EVT.
+;----------------------------------------------------------------------------;
+
+;----------------------------------------------------------------------------;
+; mouse_enable -- pointer centred, aux port on, reporting on, IRQ12 unmasked.
+; Clobbers: r10, r11
+;----------------------------------------------------------------------------;
+        align   5
+mouse_enable:
+        ldiu    r10, #MS_IDX
+        st.8    [r10], r0
+        ldiu    r10, #MS_BTN
+        st.8    [r10], r0
+        ldiu    r10, #MS_EVT
+        st.8    [r10], r0
+        ldiu    r10, #MS_X
+        ldi     r11, #320
+        st.32   [r10], r11
+        ldiu    r10, #MS_Y
+        ldi     r11, #240
+        st.32   [r10], r11
+        ldiu    r10, #MS_ON
+        ldi     r11, #1
+        st.8    [r10], r11
+        add     r10, r14, #PS2_STAT
+        ldi     r11, #0xA8              ; enable the aux (mouse) port
+        st.8    [r10], r11
+        ldi     r11, #0xD4              ; next data byte goes to the mouse
+        st.8    [r10], r11
+        add     r10, r14, #PS2_DATA
+        ldi     r11, #0xF4              ; enable data reporting (ACK FAh is dropped)
+        st.8    [r10], r11
+        add     r10, r14, #PIC_SLAVE_DATA
+        ld.8    r11, [r10]
+        and     r11, r11, #0xEF         ; unmask IRQ12
+        st.8    [r10], r11
+        add     r10, r14, #PIC_MASTER_DATA
+        ld.8    r11, [r10]
+        and     r11, r11, #0xFB         ; and the cascade (IRQ2)
+        st.8    [r10], r11
+        ret
+
+;----------------------------------------------------------------------------;
+; mouse_disable -- reporting off, IRQ12 masked.  Clobbers: r10, r11
+;----------------------------------------------------------------------------;
+mouse_disable:
+        ldiu    r10, #MS_ON
+        st.8    [r10], r0
+        add     r10, r14, #PS2_STAT
+        ldi     r11, #0xD4
+        st.8    [r10], r11
+        add     r10, r14, #PS2_DATA
+        ldi     r11, #0xF5              ; disable data reporting
+        st.8    [r10], r11
+        add     r10, r14, #PIC_SLAVE_DATA
+        ld.8    r11, [r10]
+        or      r11, r11, #0x10         ; mask IRQ12
+        st.8    [r10], r11
+        ret
+
+;----------------------------------------------------------------------------;
+; mouse_byte -- one byte from the mouse (r4).  Byte 0 of a packet must have
+; bit 3 set and no overflow bits, which also drops ACK (FAh) and reset
+; (AAh 00h) replies and resynchronises after a lost byte.
+; Clobbers: r5, r6, r10-r12
+;----------------------------------------------------------------------------;
+mouse_byte:
+        ldiu    r10, #MS_IDX
+        ld.8    r11, [r10]
+        cmp     r11, r0
+        bne     msb_1
+        and     r12, r4, #0x08
+        cmp     r12, r0
+        beq     msb_drop
+        and     r12, r4, #0xC0
+        cmp     r12, r0
+        bne     msb_drop
+        ldiu    r12, #MS_PKT
+        st.8    [r12], r4
+        ldi     r11, #1
+        st.8    [r10], r11
+        ret
+msb_1:
+        ldi     r12, #1
+        cmp     r11, r12
+        bne     msb_2
+        ldiu    r12, #MS_PKT
+        st.8    [r12 + 1], r4
+        ldi     r11, #2
+        st.8    [r10], r11
+        ret
+msb_2:
+        st.8    [r10], r0               ; the next byte starts a packet
+        ldiu    r12, #MS_ON
+        ld.8    r11, [r12]
+        cmp     r11, r0
+        beq     msb_drop
+        ldiu    r12, #MS_PKT
+        ld.8    r5, [r12]               ; flags
+        ld.8    r6, [r12 + 1]           ; dx (9-bit two's complement with flags bit 4)
+        and     r11, r5, #0x10
+        cmp     r11, r0
+        beq     msb_dx_pos
+        ldi     r11, #256
+        sub     r6, r6, r11
+msb_dx_pos:
+        mov     r12, r4                 ; dy (sign in flags bit 5), up = positive
+        and     r11, r5, #0x20
+        cmp     r11, r0
+        beq     msb_dy_pos
+        ldi     r11, #256
+        sub     r12, r12, r11
+msb_dy_pos:
+        ldiu    r10, #MS_X
+        lds.32  r11, [r10]
+        add     r11, r11, r6
+        cmp     r11, r0
+        bge     msb_x_lo
+        ldi     r11, #0
+msb_x_lo:
+        ldi     r6, #MS_XMAX
+        cmp     r11, r6
+        blt     msb_x_hi
+        mov     r11, r6
+msb_x_hi:
+        st.32   [r10], r11
+        ldiu    r10, #MS_Y
+        lds.32  r11, [r10]
+        sub     r11, r11, r12
+        cmp     r11, r0
+        bge     msb_y_lo
+        ldi     r11, #0
+msb_y_lo:
+        ldi     r6, #MS_YMAX
+        cmp     r11, r6
+        blt     msb_y_hi
+        mov     r11, r6
+msb_y_hi:
+        st.32   [r10], r11
+        and     r11, r5, #7
+        ldiu    r10, #MS_BTN
+        st.8    [r10], r11
+        ldiu    r10, #MS_EVT
+        ldi     r11, #1
+        st.8    [r10], r11
+msb_drop:
+        ret

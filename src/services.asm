@@ -339,7 +339,31 @@ irq_mouse_handler:
         push    r11
         push    r14
         ldiu    r14, #PLATFORM_BASE
-        ; Mouse data ignored in this BIOS version
+        ; Mouse bytes at the head of the 8042 buffer (MOBF): to the BIOS
+        ; pointer (ps2.asm mouse_byte).  A keyboard byte ahead of them is left
+        ; for the IRQ1 handler, which passes mouse bytes on as well.
+        push    r1
+        push    r4
+        push    r5
+        push    r6
+        push    r12
+imouse_loop:
+        add     r10, r14, #PS2_STAT
+        ld.8    r11, [r10]
+        and     r11, r11, #0x21         ; OBF + MOBF
+        ldi     r10, #0x21
+        cmp     r11, r10
+        bne     imouse_done
+        add     r10, r14, #PS2_DATA
+        ld.8    r4, [r10]
+        call    mouse_byte
+        bra     imouse_loop
+imouse_done:
+        pop     r12
+        pop     r6
+        pop     r5
+        pop     r4
+        pop     r1
         ldi     r11, #PIC_EOI
         add     r10, r14, #PIC_SLAVE_CMD
         st.8    [r10], r11

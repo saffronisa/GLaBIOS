@@ -50,8 +50,16 @@ pgi_fill:
         ; (BASIC, boot sectors, option ROMs, test harnesses) assumes it owns
         ; conventional memory.  Only expansion RAM is allocatable.
 
-        ; free pages 0x11 .. npages-1 (expansion RAM above the BIOS ROM)
-        ldi     r12, #0x11
+        ; free pages from the first one above the BIOS ROM image (it runs
+        ; past 1 MiB) .. npages-1
+        ldiu    r12, #bios_rom_end
+        ldiu    r10, #0xFFFF
+        add     r12, r12, r10
+        shr     r12, r12, #16
+        ldi     r10, #0x11
+        cmp     r12, r10
+        bge     pgi_free_high
+        mov     r12, r10
 pgi_free_high:
         cmp     r12, r11
         bge     pgi_done
@@ -97,13 +105,16 @@ pga_found:
         ldi     r5, #1
         st.8    [r10], r5               ; mark in use
         shl     r5, r12, #16            ; r5 = page PA
-        ; zero it: 8192 × 8 bytes
+        ; zero it: 2048 × 32 bytes
         mov     r10, r5
         ldiu    r11, #PG_SIZE
         add     r11, r11, r5            ; end
 pga_zero:
         st.64   [r10], r0
-        add     r10, r10, #8
+        st.64   [r10 + 8], r0
+        st.64   [r10 + 16], r0
+        st.64   [r10 + 24], r0
+        add     r10, r10, #32
         cmp     r10, r11
         blt     pga_zero
         ret
@@ -159,7 +170,8 @@ mmu_setup:
         beq     mmus_done
         mov     r14, r5
 
-        ; L2[i] = (i << 16) | flags for i = 0 .. 0xFF
+        ; L2[i] = (i << 16) | flags for i = 0 .. 0xFF, and 0x100 .. 0x138:
+        ; the VESA framebuffer at 16 MiB (Setup's 640x480 screen)
         ldi     r12, #0
 mmus_fill:
         shl     r11, r12, #16
@@ -174,7 +186,7 @@ mmus_flags_ok:
         add     r10, r10, r14
         st.64   [r10], r11
         add     r12, r12, #1
-        ldi     r5, #0x100
+        ldi     r5, #0x139
         cmp     r12, r5
         blt     mmus_fill
 
@@ -352,6 +364,11 @@ xgs_vgarom:
         and     r11, r11, #1
         cmp     r11, r0
         beq     xgs_unmapped
+        ldiu    r10, #CFG_RAM           ; Setup: VGA BIOS disabled
+        ld.8    r11, [r10 + CFG_FLAGS]
+        and     r11, r11, #CFG_FLAG_VGABIOS
+        cmp     r11, r0
+        beq     xgs_unmapped
         ldiu    r18, #0xF80000          ; VGA_ROM aperture
         or      r11, r18, #PTE_MMIO
         shl     r10, r17, #3
@@ -385,8 +402,8 @@ xgs_rec_low:
         ldiu    r10, #(X86ACCEL_BASE + X86ACCEL_GPAGE_PA)
         st.32   [r10], r18
         add     r17, r17, #1
-        ldi     r10, #X86_GUEST_PAGES_MAX
-        cmp     r17, r10
+        call    cfg_guest_pages         ; r5 = pages the CMOS memory setting allows
+        cmp     r17, r5
         blt     xgs_page
 xgs_pages_done:
         ldiu    r10, #X86_NPAGES

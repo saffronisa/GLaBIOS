@@ -803,6 +803,12 @@ xici_zero:
         and     r11, r11, #1
         cmp     r11, r0
         beq     xici_done
+        ldiu    r10, #CFG_RAM           ; Setup: VGA BIOS disabled
+        ld.8    r11, [r10 + CFG_FLAGS]
+        and     r11, r11, #CFG_FLAG_VGABIOS
+        cmp     r11, r0
+        beq     xici_done
+        add     r10, r14, #VGA_EXT_CTL
         ldi     r11, #1
         st.8    [r10], r11              ; reload the pristine ROM image
         ldiu    r10, #VGA_BOOT_STUB

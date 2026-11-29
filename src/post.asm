@@ -601,13 +601,29 @@ POST_DONE:
         call    bios_svctbl_init
 
 ;----------------------------------------------------------------------------;
+; Firmware settings from CMOS (cmos.asm) -> the x86 card
+;----------------------------------------------------------------------------;
+        call    cfg_load
+        call    cfg_apply_card
+
+;----------------------------------------------------------------------------;
 ; [40] BOOTSTRAP — INT 19h
 ;----------------------------------------------------------------------------;
 ; Draw boot menu; if Esc/no-selection (r5=0xFF) skip straight to BASIC.
 ; Otherwise attempt bootstrap from the selected (and subsequent) devices.
 ; Falls through to INT 18h (ROM BASIC) if no device boots.
 ;----------------------------------------------------------------------------;
-        call    draw_split_menu         ; boot menu; r5 = selection or 0xFF
+post_boot_menu:
+        call    draw_split_menu         ; boot menu; r5 = selection, FFh BASIC, FEh Setup
+        ldi     r10, #0xFE
+        cmp     r5, r10
+        bne     post_not_setup
+        call    setup_main              ; r5 = 2: settings saved
+        ldi     r10, #2
+        cmp     r5, r10
+        bne     post_boot_menu
+        jmp     bios_warm_reboot        ; every setting takes effect from POST
+post_not_setup:
         ldi     r10, #0xFF
         cmp     r5, r10
         beq     post_go_basic           ; Esc pressed → go directly to BASIC

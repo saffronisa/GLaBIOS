@@ -1460,11 +1460,17 @@ vs_delay:
 ; Row  23     help bar
 ; Row  24     help bar continued
 ;
-; Returns: r5 = selected boot entry index (0..N-1) or 0xFF (BASIC / Esc)
+; Rows  2..N  boot entries (auto-detected), ROM BASIC, Firmware Setup
+; Row  21     auto-boot countdown (CMOS boot menu timeout, cmos.asm)
+; The CMOS default boot device picks the entry selected first.
+; Returns: r5 = selected boot entry index (0..N-1), 0xFF (BASIC / Esc) or
+;          0xFE (Firmware Setup: the entry, F2 or Del)
 ; Clobbers: r5–r7, r9–r13, r24, r25
 ;----------------------------------------------------------------------------;
 draw_split_menu:
         push    r1
+        push    r21
+        push    r22
 
         ; clear screen: space + 0x07
         ldiu    r13, #VRAM_BASE
@@ -1493,8 +1499,8 @@ dsm_cls:
         ldi     r23, #0                 ; r23 = loop index
 dsm_draw_all:
         ; draw boot entries
-        ldi     r11, #1
-        add     r11, r25, r11           ; total = entries + 1 (BASIC)
+        ldi     r11, #2
+        add     r11, r25, r11           ; total = entries + BASIC + Setup
         cmp     r23, r11
         bge     dsm_draw_all_done
         mov     r5, r23
@@ -1504,8 +1510,44 @@ dsm_draw_all:
         bra     dsm_draw_all
 dsm_draw_all_done:
 
-        ; highlight entry 0
+        ; first selection: the CMOS default boot device (first entry of
+        ; that type; ROM BASIC is the BASIC slot), else entry 0
         ldi     r24, #0
+        ldiu    r10, #CFG_RAM
+        ld.8    r11, [r10 + CFG_BOOT_PREF]
+        ldi     r12, #3
+        cmp     r11, r12
+        bne     dsm_pref_fdd
+        mov     r24, r25
+        bra     dsm_pref_done
+dsm_pref_fdd:
+        ldi     r12, #1
+        cmp     r11, r12
+        bne     dsm_pref_hdd
+        ldi     r13, #BOOT_TYPE_FDD
+        bra     dsm_pref_scan
+dsm_pref_hdd:
+        ldi     r12, #2
+        cmp     r11, r12
+        bne     dsm_pref_done
+        ldi     r13, #BOOT_TYPE_ATA
+dsm_pref_scan:
+        ldi     r12, #0
+dsm_pref_loop:
+        cmp     r12, r25
+        bge     dsm_pref_done
+        ldi     r10, #BOOT_ENT_SIZE
+        mul     r10, r10, r12
+        ldiu    r11, #BOOT_ENT_BASE
+        add     r10, r10, r11
+        ld.8    r11, [r10]
+        cmp     r11, r13
+        beq     dsm_pref_found
+        add     r12, r12, #1
+        bra     dsm_pref_loop
+dsm_pref_found:
+        mov     r24, r12
+dsm_pref_done:
         mov     r5, r24
         ldi     r6, #1
         call    draw_menu_entry
@@ -1516,9 +1558,76 @@ dsm_draw_all_done:
         ldiu    r5, #str_menu_help
         call    print_str
 
+        ; auto-boot countdown: r22 = deadline tick (0 = none), r21 = seconds shown
+        ldi     r22, #0
+        ldi     r21, #-1
+        ldiu    r10, #CFG_RAM
+        ld.8    r11, [r10 + CFG_BOOT_WAIT]
+        cmp     r11, r0
+        beq     dsm_input
+        ldi     r12, #182
+        mul     r11, r11, r12
+        ldi     r12, #10
+        divu    r11, r11, r12           ; seconds x 18.2
+        ldiu    r10, #BDA_TIMER_TICKS
+        ld.32   r22, [r10]
+        add     r22, r22, r11
+        cmp     r22, r0
+        bne     dsm_input
+        ldi     r22, #1
+
         ; input loop
 dsm_input:
-        call    bios_ps2_getkey
+        call    bios_ps2_poll
+        cmp     r5, r0
+        bne     dsm_key
+        cmp     r22, r0
+        beq     dsm_input               ; no countdown: wait for a key
+        ldiu    r10, #BDA_TIMER_TICKS
+        ld.32   r11, [r10]
+        sub     r11, r22, r11           ; ticks left
+        cmp     r11, r0
+        blt     dsm_select
+        beq     dsm_select
+        ldi     r12, #10
+        mul     r11, r11, r12
+        ldi     r12, #182
+        divu    r11, r11, r12
+        add     r11, r11, #1            ; seconds left (rounded up)
+        cmp     r11, r21
+        beq     dsm_input
+        mov     r21, r11
+        ldiu    r13, #(VRAM_BASE + 21*160)
+        ldi     r7, #ATTR_TXT
+        ldiu    r5, #str_menu_auto1
+        call    print_str
+        mov     r9, r21
+        call    print_decimal
+        ldiu    r5, #str_menu_auto2
+        call    print_str
+        bra     dsm_input
+dsm_key:
+        cmp     r22, r0
+        beq     dsm_key_go
+        ldi     r22, #0                 ; any key stops the countdown
+        push    r5
+        ldiu    r13, #(VRAM_BASE + 21*160)
+        ldi     r12, #80
+        ldi     r11, #0x0720
+dsm_clr_auto:
+        st.16   [r13], r11
+        add     r13, r13, #2
+        sub     r12, r12, #1
+        cmp     r12, r0
+        bne     dsm_clr_auto
+        pop     r5
+dsm_key_go:
+        ldi     r11, #0x3C              ; F2
+        cmp     r5, r11
+        beq     dsm_setup
+        ldi     r11, #0x53              ; Del
+        cmp     r5, r11
+        beq     dsm_setup
 
         ldi     r11, #PS2_KEY_UP
         cmp     r5, r11
@@ -1551,8 +1660,9 @@ dsm_up:
         bra     dsm_input
 
 dsm_down:
-        ; max index = r25 (BASIC slot)
-        cmp     r24, r25
+        ; max index = r25 + 1 (Setup slot)
+        add     r11, r25, #1
+        cmp     r24, r11
         bge     dsm_input
         mov     r5, r24
         ldi     r6, #0
@@ -1564,19 +1674,25 @@ dsm_down:
         bra     dsm_input
 
 dsm_select:
-        ; if BASIC slot selected, return 0xFF
+        ; BASIC slot: 0xFF; Setup slot: 0xFE
+        add     r11, r25, #1
+        cmp     r24, r11
+        beq     dsm_setup
         cmp     r24, r25
         bne     dsm_select_boot
         ldi     r5, #0xFF
-        pop     r1
-        ret
+        bra     dsm_ret
 dsm_select_boot:
         mov     r5, r24
-        pop     r1
-        ret
-
+        bra     dsm_ret
+dsm_setup:
+        ldi     r5, #0xFE
+        bra     dsm_ret
 dsm_esc:
         ldi     r5, #0xFF
+dsm_ret:
+        pop     r22
+        pop     r21
         pop     r1
         ret
 
@@ -1659,6 +1775,9 @@ dme_fill:
         ld.8    r29, [r10]              ; r29 = boot entry count
         cmp     r25, r29
         beq     dme_basic_slot
+        add     r10, r29, #1
+        cmp     r25, r10
+        beq     dme_setup_slot
 
         ; load boot entry
         ldi     r11, #BOOT_ENT_SIZE
@@ -1739,6 +1858,10 @@ dme_rom:
 dme_basic_slot:
         ldiu    r5, #str_boot_basic
         call    print_str
+        bra     dme_done
+dme_setup_slot:
+        ldiu    r5, #str_boot_setup
+        call    print_str
 dme_done:
         pop     r29
         pop     r28
@@ -1755,7 +1878,11 @@ str_menu_title:
         asciiz  "  Saffron GLaBIOS 2026.6.2 -- Select boot device"
 
 str_menu_help:
-        asciiz  "  Up/Down: navigate   Enter: boot   Esc: ROM BASIC"
+        asciiz  "  Up/Down: navigate   Enter: boot   F2/Del: Setup   Esc: ROM BASIC"
+str_menu_auto1:
+        asciiz  "  Booting the selected entry in "
+str_menu_auto2:
+        asciiz  " s -- press any key to stop  "
 
 str_boot_mbr:   asciiz  "HDD - MBR "
 str_boot_gpt:   asciiz  "HDD - GPT "
@@ -1763,6 +1890,7 @@ str_boot_fdd:   asciiz  "Floppy "
 str_boot_rom:   asciiz  "Option ROM"
 str_boot_drive: asciiz  " drive "
 str_boot_basic: asciiz  "ROM BASIC"
+str_boot_setup: asciiz  "Firmware Setup"
 
 ; Bracket separators used by print_col and storage.asm
 str_sep_l:      asciiz  " [ "
