@@ -1223,9 +1223,15 @@ ph8_write_lo:
 ; print_decimal — write unsigned integer (0–999) as decimal, no leading zeros
 ;
 ; in:  r9 = value   r13 = VRAM ptr   r7 = attribute
-; Uses: r6, r10, r20–r23
+; Uses: r6, r10 (r20–r23 are saved and restored)
 ;----------------------------------------------------------------------------;
 print_decimal:
+        ; r20-r23 are saved: callers keep loop state there (ata_probe_drive's
+        ; slot counter was reset to count/100 = 0 and the probe ran ~100x)
+        push    r20
+        push    r21
+        push    r22
+        push    r23
         ldi     r10, #100
         divu    r20, r9, r10
         modu    r21, r9, r10
@@ -1259,6 +1265,10 @@ pd_skip_t:
         add     r13, r13, #1
         st.8    [r13], r7
         add     r13, r13, #1
+        pop     r23
+        pop     r22
+        pop     r21
+        pop     r20
         ret
 
 ;----------------------------------------------------------------------------;

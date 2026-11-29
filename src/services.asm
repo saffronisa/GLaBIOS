@@ -356,6 +356,16 @@ irq_ide_handler:
         push    r11
         push    r14
         ldiu    r14, #PLATFORM_BASE
+        ; An x86 guest may be driving the IDE channel itself (a CD-ROM
+        ; driver through the port passthrough): give it IRQ14 too.
+        ldiu    r10, #X86_GUEST_READY
+        ld.8    r11, [r10]
+        cmp     r11, r0
+        beq     iide_no_guest
+        ldiu    r10, #(X86ACCEL_BASE + X86ACCEL_IRQ_RAISE)
+        ldiu    r11, #0x4000            ; IRQ14
+        st.32   [r10], r11
+iide_no_guest:
         ; PIO transfers suppress IRQ via nIEN; EOI is sufficient.
         ldi     r11, #PIC_EOI
         add     r10, r14, #PIC_SLAVE_CMD
