@@ -148,6 +148,14 @@ i13o_params:                            ; AL = 0, BL = type, CX = cyl/sec, DX = 
 i13o_type:                              ; AH = type, CX:DX = sector count
         and     r12, r20, #0xFF
         or      r3, r3, r12
+        and     r10, r23, #0x80         ; DL < 80h: a floppy keeps CX:DX (only
+        cmp     r10, r0                 ; disks return a sector count; IO.SYS
+        bne     i13o_type_disk          ; keeps state in CX across the call)
+        mov     r4, r21
+        mov     r5, r22
+        mov     r6, r23
+        bra     i13o_flags
+i13o_type_disk:
         shl     r10, r4, #16
         and     r12, r6, #0xFFFF
         or      r10, r10, r12           ; 32-bit sector count
@@ -579,6 +587,18 @@ int_13_fdc_stub:
         cmp     r20, r10
         beq     fdc_13_get_params
 
+        ldi     r10, #0x15
+        cmp     r20, r10
+        beq     fdc_13_type
+
+        ldi     r10, #0x16
+        cmp     r20, r10
+        beq     fdc_13_changeline
+
+        ldi     r10, #0x17              ; set DASD type (FORMAT): nothing to set
+        cmp     r20, r10
+        beq     fdc_13_ok
+
         bra     fdc_13_bad_cmd
 
 ;----------------------------------------------------------------------------;
@@ -792,28 +812,102 @@ fdc_13_vfy_ok:
         bra     int_13_exit_ok
 
 ;----------------------------------------------------------------------------;
-; AH=8: Get drive parameters (returns 1.44 MB geometry)
+; AH=8: Get drive parameters, from the CMOS drive type (fdc_drive_type)
+; Out: BL(r4) = type, CH(r5) = max cylinder, CL(r6) = sectors/track,
+;      DH(r7) = max head, DL(r8) = drives installed.  No drive: all 0 but DL.
 ;----------------------------------------------------------------------------;
 fdc_13_get_params:
-        ; DL = number of floppy drives from EQUIP_FLAGS
-        ldi     r10, #BDA_EQUIP_FLAGS
-        ld.16   r11, [r10]
-        ; bits 7:6 = (floppy count - 1) when bit 0 set; simplify: read BDA
-        ; For now return 1 drive
-        ldi     r8, #1                  ; DL = 1 drive
-        ; BL = drive type: 4 = 1.44 MB
-        ldi     r4, #4
-        ; CX: CH = max track (79), CL = spt | (max_cyl_hi<<6)
-        ; max track = 79 (0x4F); spt = 18 (0x12); cyl_hi = 0
-        ; CH = 79 = 0x4F, CL = 0x12 | (0<<6) = 0x12
-        ldi     r5, #0x4F               ; CH = max track
-        ldi     r6, #0x12               ; CL = sectors per track (18)
-        ; DH = max head (1)
-        ldi     r7, #1                  ; DH = 1 (0-based max head)
-        ldi     r3, #0                  ; AH = 0
+        call    fdc_drive_count         ; r11
+        mov     r8, r11                 ; DL = drives installed
+        cmp     r21, r11
+        bge     fgp_none
+        call    fdc_drive_type          ; r11 = CMOS type
+        mov     r4, r11                 ; BL
+        ldi     r7, #1                  ; DH = max head
+        ldi     r5, #79                 ; 3.5" 1.44 MB (type 4) by default
+        ldi     r6, #18
+        ldi     r10, #3                 ; 3.5" 720 KB
+        cmp     r11, r10
+        bne     fgp_t2
+        ldi     r6, #9
+        bra     fdc_13_ok
+fgp_t2:
+        ldi     r10, #2                 ; 5.25" 1.2 MB
+        cmp     r11, r10
+        bne     fgp_t1
+        ldi     r6, #15
+        bra     fdc_13_ok
+fgp_t1:
+        ldi     r10, #1                 ; 5.25" 360 KB
+        cmp     r11, r10
+        bne     fgp_t5
+        ldi     r5, #39
+        ldi     r6, #9
+        bra     fdc_13_ok
+fgp_t5:
+        ldi     r10, #5                 ; 3.5" 2.88 MB
+        cmp     r11, r10
+        bne     fdc_13_ok
+        ldi     r6, #36
+        bra     fdc_13_ok
+fgp_none:
+        ldi     r4, #0
+        ldi     r5, #0
+        ldi     r6, #0
+        ldi     r7, #0
+fdc_13_ok:
+        ldi     r3, #0
         ldi     r10, #BDA_FD_LAST_OP
         st.8    [r10], r0
         bra     int_13_exit_ok
+
+;----------------------------------------------------------------------------;
+; AH=15h: Get drive type.  AH = 02h (diskette drive with change line) for an
+; installed drive, 00h for none.  CX:DX = 0.
+;----------------------------------------------------------------------------;
+fdc_13_type:
+        call    fdc_drive_count
+        ldi     r3, #0
+        cmp     r21, r11
+        bge     fdc_type_done
+        ldi     r3, #2
+fdc_type_done:
+        ldi     r4, #0
+        ldi     r6, #0
+        ldi     r10, #BDA_FD_LAST_OP
+        st.8    [r10], r0
+        bra     int_13_exit_ok
+
+;----------------------------------------------------------------------------;
+; AH=16h: Disk change status.  The drive's change line (DIR bit 7) is set
+; when a disk is inserted or ejected; DOS asks here before trusting its
+; cached FAT/directory.  Changed: AH = 06h, CF = 1, and the line is reset
+; with a recalibrate (a step with a disk in the drive clears it; with no
+; disk it stays set and the next read fails "not ready").  Not changed:
+; AH = 0, CF = 0.  No such drive: AH = 80h, CF = 1.
+;----------------------------------------------------------------------------;
+fdc_13_changeline:
+        call    fdc_drive_count
+        cmp     r21, r11
+        bge     fcl_timeout
+        mov     r5, r21
+        call    fdc_motor_on            ; selects the drive
+        ldi     r10, #FDC_DIR
+        add     r10, r14, r10
+        ld.8    r11, [r10]
+        and     r11, r11, #0x80
+        cmp     r11, r0
+        beq     fdc_13_ok               ; not changed
+        mov     r5, r21
+        call    fdc_recalibrate         ; reset the change line
+        ldi     r3, #0x06
+        bra     fcl_err
+fcl_timeout:
+        ldi     r3, #0x80
+fcl_err:
+        ldi     r10, #BDA_FD_LAST_OP
+        st.8    [r10], r3
+        bra     int_13_exit_err
 
         else
 
@@ -1844,6 +1938,67 @@ fdc_rs_done:
         ret
 
 ;----------------------------------------------------------------------------;
+; cmos_read -- read one CMOS/RTC register, interrupts masked (the RTC ISR
+; also writes the index register)
+; In: r11 = index     Out: r11 = value     Clobbers: r10, r12, r13
+;----------------------------------------------------------------------------;
+cmos_read:
+        rflags  r12
+        ldi     r13, #1
+        shl     r13, r13, #30           ; SAFFRON_FLAG_IE
+        or      r10, r12, r13
+        xor     r10, r10, r13
+        wflags  r10                     ; IE off
+        add     r10, r14, #RTC_ADDR
+        st.8    [r10], r11
+        add     r10, r14, #RTC_DATA
+        ld.8    r11, [r10]
+        wflags  r12                     ; IE as it was
+        ret
+
+;----------------------------------------------------------------------------;
+; fdc_drive_count -- floppy drives installed, from the equipment word
+; Out: r11 = 0..4     Clobbers: r10
+;----------------------------------------------------------------------------;
+fdc_drive_count:
+        ldi     r10, #BDA_EQUIP_FLAGS
+        ld.16   r11, [r10]
+        and     r10, r11, #1
+        cmp     r10, r0
+        beq     fdcc_none
+        shr     r11, r11, #6
+        and     r11, r11, #3
+        add     r11, r11, #1
+        ret
+fdcc_none:
+        ldi     r11, #0
+        ret
+
+;----------------------------------------------------------------------------;
+; fdc_drive_type -- CMOS drive type of drive r21 (0x10: A in bits 7:4, B in
+; bits 3:0; C:/D: are taken as type 4, 1.44 MB)
+; Out: r11 = type     Clobbers: r10, r12, r13
+;----------------------------------------------------------------------------;
+fdc_drive_type:
+        push    r1
+        ldi     r10, #2
+        cmp     r21, r10
+        bge     fdt_cd
+        ldi     r11, #0x10
+        call    cmos_read
+        cmp     r21, r0
+        bne     fdt_b
+        shr     r11, r11, #4
+fdt_b:
+        and     r11, r11, #0x0F
+        pop     r1
+        ret
+fdt_cd:
+        ldi     r11, #4
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
 ; fdc_st1_status -- 8272A ST1 error bits -> IBM INT 13h status code
 ;----------------------------------------------------------------------------;
 ; ST1 used to be returned as the status itself, so NW (not writable, 02h)
@@ -1854,8 +2009,13 @@ fdc_rs_done:
 ;   ND 04h -> 04h sector not found    DE 20h -> 10h CRC error
 ;   OR 10h -> 08h DMA overrun         EN 80h -> 04h sector not found
 ;   none   -> 20h controller failure (abnormal ST0, no ST1 cause)
+;   ST0 NR (08h, r23 = ST0) -> 80h timeout: empty drive or no drive
 ;----------------------------------------------------------------------------;
 fdc_st1_status:
+        ldi     r5, #0x80               ; ST0 NR: no disk / no drive -> timeout
+        and     r11, r23, #0x08
+        cmp     r11, r0
+        bne     fst_done
         ldi     r5, #0x03
         and     r11, r24, #0x02
         cmp     r11, r0
@@ -2012,6 +2172,29 @@ floppy_probe_drive:
         push    r1
         push    r20
 
+        ; Installed drives come from CMOS 0x14 (bit 0 = drives present,
+        ; bits 7:6 = count - 1), as on an AT; they go straight into the
+        ; equipment word.  Drives exist whether or not a disk is in them
+        ; (until 2026-11-28 this was "1 drive if A: has a readable disk",
+        ; so DOS made B: a phantom of A:).
+        ldi     r11, #0x14
+        call    cmos_read
+        and     r11, r11, #0xC1
+        ldi     r10, #BDA_EQUIP_FLAGS
+        ld.16   r12, [r10]
+        or      r12, r12, #0xC1
+        xor     r12, r12, #0xC1
+        or      r12, r12, r11
+        st.16   [r10], r12
+        and     r11, r11, #1
+        cmp     r11, r0
+        beq     fpd_no_drive
+
+        if      POST_FD_COUNT
+        call    post_fd_show
+        endif
+
+        ; A bootable disk in A: gets a boot menu entry
         ; Try to read boot sector from drive 0, track 0, head 0, sector 1
         ldi     r5, #0                  ; drive A:
         ldi     r6, #0                  ; track 0
@@ -2041,19 +2224,6 @@ floppy_probe_drive:
         call    boot_add_entry
 
 fpd_not_bootable:
-        ; drive present but no boot sector — still update equipment flags
-        ; to show 1 floppy drive
-        ldi     r10, #BDA_EQUIP_FLAGS
-        ld.16   r11, [r10]
-        or      r11, r11, #0x0001       ; bit0=1: floppy drives installed
-        ; bits 7:6 = number_of_floppies - 1 (0b00 = 1 drive)
-        ; already 0 → 1 drive
-        st.16   [r10], r11
-
-        if      POST_FD_COUNT
-        call    post_fd_show
-        endif
-
 fpd_no_drive:
         pop     r20
         pop     r1
@@ -2076,7 +2246,8 @@ post_fd_show:
         call    print_str
 
         ldi     r7, #ATTR_VAL1
-        ldi     r9, #1                  ; 1 drive detected
+        call    fdc_drive_count
+        mov     r9, r11                 ; drives installed
         call    print_decimal
 
         ldi     r7, #ATTR_TXT
