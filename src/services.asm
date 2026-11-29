@@ -439,6 +439,51 @@ int08_no_guest:
         ret
 
 ;----------------------------------------------------------------------------;
+; rtc_init_ticks -- BDA tick count = the RTC's time of day, as a PC BIOS sets
+; it at POST: DOS takes its time of day from the tick count (it showed
+; 12:01 am after every boot while POST left the count at 0).
+; ticks = seconds since midnight * 1193180 / 65536
+; Clobbers: r10-r13
+;----------------------------------------------------------------------------;
+rtc_init_ticks:
+        push    r1
+        push    r20
+        ldi     r11, #0x04              ; hours (BCD, 24-hour: POST step 13B)
+        call    cmos_read
+        call    rit_bcd
+        ldi     r12, #3600
+        mul     r20, r11, r12
+        ldi     r11, #0x02              ; minutes
+        call    cmos_read
+        call    rit_bcd
+        ldi     r12, #60
+        mul     r11, r11, r12
+        add     r20, r20, r11
+        ldi     r11, #0x00              ; seconds
+        call    cmos_read
+        call    rit_bcd
+        add     r20, r20, r11
+        ldiu    r12, #1193180
+        mul     r20, r20, r12
+        shr     r20, r20, #16           ; ticks
+        ldiu    r10, #BDA_TIMER_TICKS
+        st.32   [r10], r20
+        ldiu    r10, #BDA_TIMER
+        st.32   [r10], r20
+        ldiu    r10, #BDA_MIDNIGHT
+        st.8    [r10], r0
+        pop     r20
+        pop     r1
+        ret
+rit_bcd:                                ; r11 = BCD byte -> binary (clobbers r12, r13)
+        shr     r13, r11, #4
+        and     r11, r11, #0x0F
+        ldi     r12, #10
+        mul     r13, r13, r12
+        add     r11, r11, r13
+        ret
+
+;----------------------------------------------------------------------------;
 ; INT_1C_PROC — user timer chain stub (INT 1Ch default: do nothing)
 ;----------------------------------------------------------------------------;
 INT_1C_PROC:
