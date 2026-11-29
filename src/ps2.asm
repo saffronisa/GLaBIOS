@@ -344,6 +344,15 @@ ikbd_read_byte:
         cmp     r4, r10
         beq     ikbd_meep_done
 
+        ; -- x86 guest: it sees the same byte (IRQ1 + port 60h, x86accel.md s.14)
+        ldiu    r10, #X86_GUEST_READY
+        ld.8    r11, [r10]
+        cmp     r11, r0
+        beq     ikbd_no_guest_kbd
+        ldiu    r10, #(X86ACCEL_BASE + X86ACCEL_KBD_DATA)
+        st.32   [r10], r4
+ikbd_no_guest_kbd:
+
         ; ── load flags into r3: low=FLAGS1, high=FLAGS2 ──────────────────────
         ldi     r10, #BDA_KB_FLAGS1
         ld.8    r3, [r10]           ; low byte = FLAGS1
@@ -817,6 +826,19 @@ ikbd_done:
         bra     ikbd_read_byte      ; drain: process next byte if OBF still set
 
 ikbd_drain_done:
+        ; x86 guest: mirror the shift flags into its BDA (0040:0017/0018);
+        ; programs such as QBasic/EDIT read them there, not through INT 16h
+        ldiu    r10, #X86_GUEST_READY
+        ld.8    r11, [r10]
+        cmp     r11, r0
+        beq     ikbd_no_guest_flags
+        ldiu    r10, #BDA_KB_FLAGS1
+        ld.8    r11, [r10]
+        ld.8    r12, [r10 + 1]
+        ldiuh   r10, #X86_WINDOW_HI
+        st.8    [r10], r11
+        st.8    [r10 + 1], r12
+ikbd_no_guest_flags:
         pop     r1
         pop     r12
         pop     r11

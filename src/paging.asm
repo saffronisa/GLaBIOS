@@ -61,6 +61,12 @@ pgi_free_high:
         add     r12, r12, #1
         bra     pgi_free_high
 pgi_done:
+        ; A fresh allocator owns no guest pages: forget an x86 guest set up
+        ; before a warm reset (the BIOS scratch RAM survives it, and with
+        ; the flag still set x86_guest_setup skipped mapping the window into
+        ; the new page tables -> page fault on the next boot).
+        ldiu    r10, #X86_GUEST_READY
+        st.8    [r10], r0
         pop     r13
         ret
 
