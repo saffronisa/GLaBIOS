@@ -609,7 +609,7 @@ POST_DONE:
         ldi     r10, #0xFF
         cmp     r5, r10
         beq     post_go_basic           ; Esc pressed → go directly to BASIC
-        call    INT_19_PROC             ; bootstrap (boot.asm)
+        call    boot_from_entry         ; bootstrap from the chosen entry (boot.asm)
 
 ;----------------------------------------------------------------------------;
 ; If INT_19_PROC returns (no boot device) or Esc was pressed, go to BASIC

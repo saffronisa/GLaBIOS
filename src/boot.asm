@@ -109,6 +109,14 @@ optrom_scan_done:
 ; If no boot device succeeds, return to caller (post.asm falls to INT 18h).
 ;----------------------------------------------------------------------------;
 INT_19_PROC:
+        ldi     r5, #0                  ; INT 19h: from the first entry
+;----------------------------------------------------------------------------;
+; boot_from_entry -- bootstrap starting at boot entry r5 (the boot menu's
+; choice), then the entries after it.  (Until 2026-11-28 POST called
+; INT_19_PROC, which always started at entry 0: choosing the hard disk
+; booted the floppy whenever one was in A:.)
+;----------------------------------------------------------------------------;
+boot_from_entry:
         push    r1
         push    r28
         push    r29
@@ -118,7 +126,7 @@ INT_19_PROC:
         cmp     r28, r0
         beq     boot_no_target
 
-        ldi     r29, #0                 ; entry index
+        mov     r29, r5                 ; first entry to try
 boot_try_next:
         cmp     r29, r28
         bge     boot_no_target
