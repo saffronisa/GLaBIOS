@@ -1114,6 +1114,6 @@ INT_RET_PROC:
 ; Exception / error strings
 ;----------------------------------------------------------------------------;
 str_exc_prefix:
-        asciiz  "\r\n*** EXCEPTION vec=0x"
+        db      0x0D, 0x0A, "*** EXCEPTION vec=0x", 0   ; (this assembler has no \r\n escapes)
 str_exc_pc:
         asciiz  "  PC=0x"
