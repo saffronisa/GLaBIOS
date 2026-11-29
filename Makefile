@@ -22,7 +22,9 @@ SRCS = src/bios.asm \
        src/basic.asm \
        src/x86accel.asm \
        src/paging.asm \
-       src/services.asm
+       src/services.asm \
+       src/cmos.asm \
+       src/setup.asm
 
 all: $(OUT)
 

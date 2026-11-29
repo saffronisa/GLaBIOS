@@ -389,7 +389,7 @@ FDC_BOUNCE      equ     0x00004600  ; 512 B physical DMA bounce buffer (floppy)
 X86_WINDOW_HI   equ     0x001000    ; X86_WINDOW = 0x10_0000_0000 (bits 47:24, for ldiuh)
 X86_WINDOW_L1IX equ     0x80        ; L1 index of X86_WINDOW (VA >> 29)
 X86_GUEST_PAGES equ     17          ; guest 0x00000-0x10FFFF (first MiB + HMA)
-X86_GUEST_PAGES_MAX equ 0x80        ; with extended memory: up to 8 MiB of guest RAM
+X86_GUEST_PAGES_MAX equ 0xE0        ; with extended memory: up to 14 MiB of guest RAM (CMOS setting)
 X86_GPAGES_EXT  equ     0x00004800  ; (MAX-17) x u32: Saffron PA of guest pages 11h and up
 X86_NPAGES      equ     0x00004260  ; u16: guest pages set up (17 + extended); ext KB = (n-17)*64
 X86_GUEST_MEM_KB equ    636         ; guest BDA memory size (INT 12h)
@@ -399,6 +399,47 @@ X86ACCEL_GMAP_CTL  equ  0x58
 X86ACCEL_IRQ_RAISE equ  0x5C        ; W: bit n raises guest ISA IRQ n (docs/x86accel.md §14)
 X86ACCEL_KBD_DATA  equ  0x60        ; W: keyboard byte for the guest: IRQ1 + port 60h (x86accel.md s.14)
 X86ACCEL_IRQ_EOI   equ  0x68        ; W: bit 8 = the guest waits for a key (INT 16h, empty buffer)
+X86ACCEL_CFG_CPU   equ  0x6C        ; RW: bits 0-3 CPU profile, bits 8-15 CPUID max-leaf limit (x86accel.md s.15)
+X86ACCEL_CFG_FEAT  equ  0x70        ; RW: guest devices (bit 0 COM1 mouse, 1 CMOS, 2 IDE, 3 PIT IRQ0)
+X86ACCEL_CFG_INFO  equ  0x74        ; R: bit 0 KVM usable, bits 8-15 revision, bits 16-31 guest pages
+
+;----------------------------------------------------------------------------;
+; Firmware settings (cmos.asm, setup.asm; docs/bios.md "CMOS settings")
+; CMOS 40h-4Fh, mirrored in RAM at CFG_RAM; Yardland keeps CMOS in an NVRAM file.
+;----------------------------------------------------------------------------;
+CMOS_CFG_BASE   equ     0x40
+CMOS_SIG_VAL    equ     0x5A
+CFG_SIG         equ     0x0         ; offsets in the block / CFG_RAM
+CFG_CPU         equ     0x1         ; x86 CPU profile: 0 host, 1 Pentium II, 2 Pentium MMX, 3 486DX4
+CFG_CPUID_LIM   equ     0x2         ; CPUID max-leaf limit: 0 off, 1-3
+CFG_FEAT        equ     0x3         ; x86 card devices (X86ACCEL_CFG_FEAT bits)
+CFG_MEM_MB      equ     0x4         ; x86 guest memory in MiB, 0 = all available
+CFG_FLAGS       equ     0x5         ; bit 0: run the VGA BIOS for x86 guests
+CFG_BOOT_PREF   equ     0x6         ; boot menu default: 0 first found, 1 floppy, 2 hard disk, 3 ROM BASIC
+CFG_BOOT_WAIT   equ     0x7         ; boot menu auto-boot seconds, 0 = wait for a key
+CFG_CSUM        equ     0xF         ; block sums to 0
+CFG_CPU_COUNT   equ     4
+CFG_FEAT_DEFAULT equ    0x0F
+CFG_FLAG_VGABIOS equ    0x01
+CFG_RAM         equ     0x00005000  ; 16 B: settings in use
+CFG_EDIT        equ     0x00005010  ; 16 B: Setup's working copy
+CARD_INFO       equ     0x00005020  ; u32: x86 card CFG_INFO, 0 = no configurable card
+; PS/2 mouse (ps2.asm)
+MS_IDX          equ     0x00005040  ; u8: byte of the packet expected next
+MS_PKT          equ     0x00005041  ; 2 B: packet bytes 0-1
+MS_ON           equ     0x00005043  ; u8: 1 while the BIOS uses the mouse
+MS_BTN          equ     0x00005044  ; u8: buttons (bit 0 left, 1 right, 2 middle)
+MS_EVT          equ     0x00005045  ; u8: set by every packet
+MS_X            equ     0x00005048  ; u32: pointer x (0 .. MS_XMAX)
+MS_Y            equ     0x0000504C  ; u32: pointer y (0 .. MS_YMAX)
+MS_XMAX         equ     639
+MS_YMAX         equ     479
+; Setup (setup.asm)
+SU_BASE         equ     0x00005060  ; Setup state (setup.asm SU_* offsets)
+SU_SAVE         equ     0x00005200  ; 16x16 px under the pointer
+VESA_FB         equ     0x01000000  ; Saffron VESA framebuffer (640x480x16 bpp in mode 40h)
+VESA_STRIDE     equ     1280
+VGA_FONT16      equ     0x00F60000  ; VGA plane 2: 8x16 font, 32 B per glyph
 PTE_V           equ     0x01
 PTE_RWX         equ     0x0F        ; V | R | W | X
 PTE_RW          equ     0x07        ; V | R | W
@@ -817,3 +858,8 @@ ISA_TYPE:
         include "x86accel.asm"
         include "paging.asm"
         include "services.asm"
+        include "cmos.asm"
+        include "setup.asm"
+
+        align   5
+bios_rom_end:                           ; first byte after the ROM image (page_init)

@@ -694,7 +694,16 @@ bas_st_boot:
         call    boot_from_entry         ; returns only if nothing booted
         bra     bas_boot_failed
 bas_boot_menu:
-        call    draw_split_menu         ; r5 = entry, FFh = Esc
+        call    draw_split_menu         ; r5 = entry, FFh = Esc, FEh = Setup
+        ldi     r10, #0xFE
+        cmp     r5, r10
+        bne     bas_boot_not_setup
+        call    setup_main              ; r5 = 2: settings saved
+        ldi     r10, #2
+        cmp     r5, r10
+        bne     bas_boot_back
+        jmp     bios_warm_reboot
+bas_boot_not_setup:
         ldi     r10, #0xFF
         cmp     r5, r10
         beq     bas_boot_back
