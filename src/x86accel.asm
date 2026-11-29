@@ -341,11 +341,42 @@ xbd_int15:
         ldi     r12, #0x24
         cmp     r10, r12
         beq     xbd_15_24
+        ldi     r12, #0xC0
+        cmp     r10, r12
+        beq     xbd_15_c0
+        ldi     r12, #0x90
+        cmp     r10, r12
+        beq     xbd_15_busy
+        ldi     r12, #0x91
+        cmp     r10, r12
+        beq     xbd_15_busy
         and     r11, r3, #0xFFFF
         ldiu    r12, #0xE801
         cmp     r11, r12
         beq     xbd_15_e801
         bra     xbd_unsupported
+
+;   AH=C0h   ES:BX = system configuration table (F000:E6F5, written by
+;            x86_guest_setup in the guest ROM page), AH = 0
+;   AH=90h/91h  device busy / interrupt complete (OS hooks): AH = 0, CF = 0
+xbd_15_c0:
+        ldiu    r10, #X86_GUEST_READY
+        ld.8    r10, [r10]
+        cmp     r10, r0
+        beq     xbd_unsupported
+        ldiu    r10, #0xF0000
+        st.32   [r21 + 0x40], r10       ; ES = F000h (the card loads the segment from its base)
+        ldi     r12, #-65536
+        and     r4, r4, r12
+        ldiu    r12, #0xE6F5
+        or      r4, r4, r12             ; BX = E6F5h
+        ldi     r12, #-65281
+        and     r3, r3, r12             ; AH = 0
+        bra     xbd_15_ok
+xbd_15_busy:
+        ldi     r12, #-65281
+        and     r3, r3, r12             ; AH = 0
+        bra     xbd_15_ok
 
 xbd_15_88:
         call    xbd_ext_kb              ; r11 = KB
