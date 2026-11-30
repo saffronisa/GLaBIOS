@@ -657,6 +657,38 @@ su_set_tab:
 ;----------------------------------------------------------------------------;
 su_draw_frame:
         push    r1
+        ldiu    r7, #s_su_title
+        call    gfx_frame
+        ldi     r5, #B1_X
+        ldi     r7, #B1_W
+        ldiu    r6, #s_btn_save
+        call    su_button
+        ldi     r5, #B2_X
+        ldi     r7, #B2_W
+        ldiu    r6, #s_btn_exit
+        call    su_button
+        ldi     r5, #B3_X
+        ldi     r7, #B3_W
+        ldiu    r6, #s_btn_defaults
+        call    su_button
+        ldi     r5, #464
+        ldi     r6, #(BTN_Y + 5)
+        ldiu    r7, #s_su_hint
+        ldi     r8, #C_DIM
+        ldi     r9, #C_HEADER
+        call    gfx_text
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; gfx_frame -- the screen shared with the boot menu (bootmenu.asm):
+; background, title bar ("SAFFRON" + title r7 + version), empty footer.
+; Clobbers: r5-r13
+;----------------------------------------------------------------------------;
+gfx_frame:
+        push    r1
+        push    r16
+        mov     r16, r7
         ldi     r5, #0
         ldi     r6, #0
         ldi     r7, #640
@@ -676,16 +708,16 @@ su_draw_frame:
         ldi     r8, #2
         ldi     r9, #C_ACCENT
         call    gfx_fill
-        ldi     r5, #20
+        ldi     r5, #16
         ldi     r6, #12
         ldiu    r7, #s_su_brand
         ldi     r8, #C_ACCENT
         ldi     r9, #C_HEADER
         call    gfx_text
-        ldiu    r7, #s_su_title
+        mov     r7, r16
         ldi     r8, #C_TEXT
         call    gfx_text
-        ldi     r5, #500
+        ldi     r5, #496
         ldiu    r7, #s_su_version
         ldi     r8, #C_DIM
         call    gfx_text
@@ -702,24 +734,7 @@ su_draw_frame:
         ldi     r8, #1
         ldi     r9, #C_ROW
         call    gfx_fill
-        ldi     r5, #B1_X
-        ldi     r7, #B1_W
-        ldiu    r6, #s_btn_save
-        call    su_button
-        ldi     r5, #B2_X
-        ldi     r7, #B2_W
-        ldiu    r6, #s_btn_exit
-        call    su_button
-        ldi     r5, #B3_X
-        ldi     r7, #B3_W
-        ldiu    r6, #s_btn_defaults
-        call    su_button
-        ldi     r5, #464
-        ldi     r6, #(BTN_Y + 5)
-        ldiu    r7, #s_su_hint
-        ldi     r8, #C_DIM
-        ldi     r9, #C_HEADER
-        call    gfx_text
+        pop     r16
         pop     r1
         ret
 

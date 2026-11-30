@@ -860,6 +860,7 @@ ISA_TYPE:
         include "services.asm"
         include "cmos.asm"
         include "setup.asm"
+        include "bootmenu.asm"
 
         align   5
 bios_rom_end:                           ; first byte after the ROM image (page_init)
