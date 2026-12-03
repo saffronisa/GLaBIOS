@@ -623,9 +623,15 @@ xbd_int14:
         bra     xbd_write_back
 ; INT 16h for a guest in page-list mode: AH=00h/10h with an empty ring does
 ; not wait here -- the guest's keyboard IRQ can't be delivered while it is
-; paused in a BIOS call.  The return IP is moved back over its INT 16h
-; (CD 16) instead: the guest re-executes it, taking pending IRQs in between,
-; like a PC's INT 16h waiting with interrupts on.
+; paused in a BIOS call.  The card is asked to repeat the INT instead
+; (IRQ_EOI bit 9): the guest resumes at the INT 16h stub's trap with
+; interrupts on, taking pending IRQs in between, like a PC's INT 16h
+; waiting with STI.  When the caller reached us with INT 16h itself (CD 16
+; just before its return IP) the return IP is moved back over it instead,
+; so the INT runs again through any hooks (MS-DOS 6.22 Setup serves keys in
+; its own INT 16h hook).  A hook that chains here with PUSHF + CALL FAR has
+; no CD 16 there: moving its return IP jumped into the middle of its
+; instruction (Win95 Setup under a Win98 boot disk ran into empty memory).
 xbd_int16:
         ldiu    r10, #X86_GUEST_READY
         ld.8    r11, [r10]
@@ -648,17 +654,36 @@ xbd_int16:
         and     r11, r11, #0xEF
         cmp     r11, r0
         bne     xbd_int16_bios          ; AH=01h/11h: ZF=1 via INT_16_PROC
-        ld.32   r10, [r21 + 0x44]       ; AH=00h/10h: SS base
+        push    r13                     ; AH=00h/10h: wait
+        ld.32   r10, [r21 + 0x44]       ; SS base
         ld.32   r11, [r21 + 0x20]       ; ESP
         and     r11, r11, #0xFFFF
-        add     r10, r10, r11           ; guest SS:SP = return IP of the INT
+        add     r10, r10, r11           ; guest SS:SP = the INT's return IP
         ldiuh   r10, #X86_WINDOW_HI
-        ld.16   r11, [r10]
+        ld.16   r11, [r10]              ; IP
+        ld.16   r13, [r10 + 2]          ; CS
+        shl     r13, r13, #4
+        sub     r11, r11, #2
+        and     r11, r11, #0xFFFF
+        add     r13, r13, r11           ; CS:IP-2
+        ldiu    r11, #0xFFFFF
+        and     r13, r13, r11
+        ldiuh   r13, #X86_WINDOW_HI
+        ld.16   r13, [r13]
+        ldiu    r11, #0x16CD            ; CD 16 = INT 16h
+        cmp     r13, r11
+        pop     r13
+        beq     xbd_int16_again
+        ldiu    r11, #0x200             ; reached by CALL FAR: repeat at the
+        st.32   [r12], r11              ; stub (IF on meanwhile: callers often
+        bra     xbd_done                ; poll with CLI -- no IRQ, no key, ever)
+xbd_int16_again:
+        ld.16   r11, [r10]              ; INT 16h: run it again
         sub     r11, r11, #2
         st.16   [r10], r11
         ld.16   r11, [r10 + 4]          ; FLAGS: IF on, as a PC's INT 16h does
-        or      r11, r11, #0x200        ; STI while it waits (callers often
-        st.16   [r10 + 4], r11          ; poll with CLI: no IRQ, no key, ever)
+        or      r11, r11, #0x200        ; STI while it waits
+        st.16   [r10 + 4], r11
         bra     xbd_done                ; registers untouched
 xbd_int16_bios:
         call    INT_16_PROC
