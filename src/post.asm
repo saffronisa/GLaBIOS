@@ -555,10 +555,12 @@ mmu_probe_done:
         ld.8    r11, [r10]
         and     r11, r11, #0xFD         ; clear bit 1 (IRQ1 = KBD)
         st.8    [r10], r11
-        ; Unmask RTC (IRQ8) in 8259A slave PIC: clear bit 0 of slave IMR
+        ; Unmask RTC (IRQ8) and ATA (IRQ14) in 8259A slave PIC: clear bits 0
+        ; and 6 of slave IMR.  The firmware's own disk I/O runs with nIEN set;
+        ; IRQ14 is for an x86 guest's ATAPI driver (irq_ide_handler forwards it).
         add     r10, r14, #PIC_SLAVE_DATA
         ld.8    r11, [r10]
-        and     r11, r11, #0xFE         ; clear bit 0 (IRQ8 = RTC)
+        and     r11, r11, #0xBE         ; clear bits 0 (IRQ8 = RTC), 6 (IRQ14 = ATA)
         st.8    [r10], r11
 
 ;----------------------------------------------------------------------------;
