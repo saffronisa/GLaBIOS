@@ -418,6 +418,7 @@ xgs_pages_done:
         st.8    [r10], r11
 
 xgs_bda:
+        call    cmos_mem_size           ; AT memory-size bytes for the guest
         ; guest BDA = BIOS BDA (0x400–0x4FF), memory size 636 KiB
         ldiu    r10, #BDA_BASE
         ldiu    r11, #BDA_BASE

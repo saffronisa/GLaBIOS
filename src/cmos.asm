@@ -8,8 +8,9 @@
 ;   cfg_load                 CMOS 40h-4Fh -> CFG_RAM (defaults if invalid)
 ;   cfg_save                 CFG_RAM -> CMOS (new checksum)
 ;   cfg_defaults             CFG_RAM = factory settings
-;   cfg_apply_card           CFG_RAM -> the x86 card's CFG_CPU / CFG_FEAT
+;   cfg_apply_card           CFG_RAM -> the x86 card's CFG_CPU / CFG_FEAT / CFG_SPEED
 ;   cfg_guest_pages          guest pages the memory setting allows
+;   cmos_mem_size            AT memory-size bytes (15h-18h, 30h-31h, 2Eh-2Fh)
 ;----------------------------------------------------------------------------;
 
 ;----------------------------------------------------------------------------;
@@ -114,6 +115,10 @@ cfgl_loop:
         ldi     r12, #(X86_GUEST_PAGES_MAX / 16 + 1)
         cmp     r11, r12
         bge     cfgl_bad
+        ld.8    r11, [r10 + CFG_SPEED]
+        ldi     r12, #100
+        cmp     r11, r12
+        bge     cfgl_bad
         ldi     r5, #0
         bra     cfgl_done
 cfgl_bad:
@@ -162,6 +167,67 @@ cfgs_write:
         ret
 
 ;----------------------------------------------------------------------------;
+; cmos_mem_size -- the AT memory-size bytes, for x86 guests that read CMOS
+; through ports 70h/71h (x86accel CFG_FEAT bit 1): 15h/16h base memory KB
+; (640), 17h/18h and 30h/31h extended memory KB ((X86_NPAGES - 17) * 64,
+; as INT 15h AH=88h), and the checksum of 10h-2Dh at 2Eh (high byte)/2Fh.
+; Windows 95 Setup's hardware detection takes the extended memory size from
+; 17h/18h; with a fresh NVRAM (all zero) it reported "Your computer has 0
+; bytes of memory (RAM)".  Page-list mode only (x86_guest_setup).
+; Clobbers: r5, r10-r12
+;----------------------------------------------------------------------------;
+cmos_mem_size:
+        push    r1
+        push    r6
+        push    r7
+        push    r8
+        ldi     r5, #0x15
+        ldi     r6, #0x80               ; 640 KiB = 0280h
+        call    cmos_wr
+        ldi     r5, #0x16
+        ldi     r6, #0x02
+        call    cmos_wr
+        ldiu    r10, #X86_NPAGES
+        ld.16   r7, [r10]
+        ldi     r10, #X86_GUEST_PAGES
+        sub     r7, r7, r10
+        shl     r7, r7, #6              ; r7 = extended KB
+        ldi     r5, #0x17
+        and     r6, r7, #0xFF
+        call    cmos_wr
+        ldi     r5, #0x18
+        shr     r6, r7, #8
+        call    cmos_wr
+        ldi     r5, #0x30
+        and     r6, r7, #0xFF
+        call    cmos_wr
+        ldi     r5, #0x31
+        shr     r6, r7, #8
+        call    cmos_wr
+        ldi     r7, #0                  ; sum
+        ldi     r8, #0x10
+cms_sum:
+        mov     r5, r8
+        call    cmos_rd
+        add     r7, r7, r5
+        add     r8, r8, #1
+        ldi     r10, #0x2E
+        cmp     r8, r10
+        blt     cms_sum
+        ldi     r5, #0x2E
+        shr     r6, r7, #8
+        and     r6, r6, #0xFF
+        call    cmos_wr
+        ldi     r5, #0x2F
+        and     r6, r7, #0xFF
+        call    cmos_wr
+        pop     r8
+        pop     r7
+        pop     r6
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
 ; card_probe -- CARD_INFO = the x86 card's CFG_INFO when the card has the
 ; configuration registers (revision 2+), else 0.  Clobbers: r10-r12
 ;----------------------------------------------------------------------------;
@@ -205,6 +271,9 @@ cfg_apply_card:
         st.32   [r12], r11
         ld.8    r11, [r10 + CFG_FEAT]
         ldiu    r12, #(X86ACCEL_BASE + X86ACCEL_CFG_FEAT)
+        st.32   [r12], r11
+        ld.8    r11, [r10 + CFG_SPEED]  ; revision 2 cards ignore the write
+        ldiu    r12, #(X86ACCEL_BASE + X86ACCEL_CFG_SPEED)
         st.32   [r12], r11
 cfga_done:
         ret

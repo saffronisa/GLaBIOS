@@ -2,11 +2,11 @@
 #----------------------------------------------------------------------------#
 # BIOS
 # Build with: make
-# Requires vasmsaffron_oldstyle at ../../vasm/vasmsaffron_oldstyle
+# Requires vasmsaffron_oldstyle at ../vasm/vasmsaffron_oldstyle
 #             (or override: make VASM=/path/to/vasmsaffron_oldstyle)
 #----------------------------------------------------------------------------#
 
-VASM      ?= ../../vasm/vasmsaffron_oldstyle
+VASM      ?= ../vasm/vasmsaffron_oldstyle
 VASMFLAGS  = -Fbin -ldots -x
 SRC        = src/bios.asm
 OUT        = bios.bin

@@ -1429,7 +1429,7 @@ cur_white:
 ; tabs: dl name, dl items, dl count
 su_tabs:
         dl      s_tab_main, it_main, 5
-        dl      s_tab_x86, it_x86, 8
+        dl      s_tab_x86, it_x86, 9
         dl      s_tab_boot, it_boot, 2
         dl      s_tab_exit, it_exit, 3
 
@@ -1448,6 +1448,8 @@ it_main:
 it_x86:
         db      IT_OPTION, CFG_CPU, 0, 4
         dl      s_o_cpu, ch_cpu, h_cpu
+        db      IT_OPTION, CFG_SPEED, 0, 5
+        dl      s_o_speed, ch_speed, h_speed
         db      IT_OPTION, CFG_CPUID_LIM, 0, 4
         dl      s_o_cpuid, ch_cpuid, h_cpuid
         db      IT_OPTION, CFG_MEM_MB, 0, 7
@@ -1480,6 +1482,8 @@ ch_flag:
         dl      s_c_disabled, 0, s_c_enabled, 1
 ch_cpu:
         dl      s_c_host, 0, s_c_p2, 1, s_c_pmmx, 2, s_c_486, 3
+ch_speed:
+        dl      s_c_full, 0, s_c_p50, 50, s_c_p25, 25, s_c_p10, 10, s_c_p5, 5
 ch_cpuid:
         dl      s_c_disabled, 0, s_c_leaf1, 1, s_c_leaf2, 2, s_c_leaf3, 3
 ch_mem:
@@ -1515,6 +1519,7 @@ s_i_memory:     asciiz  "Saffron memory"
 s_i_card:       asciiz  "x86 card"
 s_i_video:      asciiz  "Video"
 s_o_cpu:        asciiz  "CPU profile"
+s_o_speed:      asciiz  "CPU speed"
 s_o_cpuid:      asciiz  "Limit CPUID MaxVal"
 s_o_mem:        asciiz  "Guest memory"
 s_o_mouse:      asciiz  "Serial mouse (COM1)"
@@ -1534,6 +1539,11 @@ s_c_host:       asciiz  "Host CPU"
 s_c_p2:         asciiz  "Pentium II"
 s_c_pmmx:       asciiz  "Pentium MMX"
 s_c_486:        asciiz  "486DX4"
+s_c_full:       asciiz  "Full"
+s_c_p50:        asciiz  "50%"
+s_c_p25:        asciiz  "25%"
+s_c_p10:        asciiz  "10%"
+s_c_p5:         asciiz  "5%"
 s_c_leaf1:      asciiz  "Leaf 1"
 s_c_leaf2:      asciiz  "Leaf 2"
 s_c_leaf3:      asciiz  "Leaf 3"
@@ -1561,6 +1571,7 @@ h_memory:       db      "RAM of the Saffron", 10, "machine.  x86 guests", 10, "g
 h_card:         db      "The x86 acceleration", 10, "card runs PC software", 10, "on the host CPU", 10, "through KVM.", 0
 h_video:        db      "IBM VGA compatible", 10, "card.  Its BIOS ROM", 10, "serves x86 guests.", 0
 h_cpu:          db      "What CPUID tells the", 10, "guest it runs on.", 10, 10, "Host CPU: the host's", 10, "features (no APIC).", 10, "The others describe", 10, "period processors.", 0
+h_speed:        db      "Share of host CPU", 10, "time the guest may", 10, "spend running, for", 10, "programs that are", 10, "too fast on a modern", 10, "CPU.  Full: no cap.", 0
 h_cpuid:        db      "Caps the highest", 10, "standard CPUID leaf.", 10, 10, "Windows NT 4.0 needs", 10, "Leaf 2 or 3 on", 10, "modern CPUs.", 0
 h_mem:          db      "Memory for x86", 10, "guests (first MiB", 10, "included).  INT 15h", 10, "reports the rest as", 10, "extended memory.", 10, 10, "NT 4.0 needs 12 MiB.", 0
 h_mouse:        db      "Microsoft serial", 10, "mouse on COM1 (3F8h,", 10, "IRQ 4) for the guest.", 0
