@@ -386,31 +386,16 @@ int_13_write:
         bra     int_13_xfer_done
 
 ;----------------------------------------------------------------------------;
-; INT 13, 4: Verify sectors — read each sector into the 512-byte ATA_SCRATCH
-; one at a time (the caller's buffer is not touched).
+; INT 13, 4: Verify sectors — one READ VERIFY SECTORS command for the whole
+; range: nothing is transferred (the caller's buffer is not touched).
 ;----------------------------------------------------------------------------;
 int_13_verify:
         call    int13_chs_lba
         bne     int_13_bad_param
-        push    r23
-        push    r24
-        mov     r23, r10                ; LBA
-        and     r24, r4, #0xFF          ; sectors left
-iv_loop:
         sub     r5, r21, #0x80
-        mov     r6, r23
-        ldi     r7, #0
-        ldi     r8, #1
-        ldiu    r9, #ATA_SCRATCH
-        call    ata_read_sector
-        cmp     r5, r0
-        bne     iv_done
-        add     r23, r23, #1
-        sub     r24, r24, #1
-        bne     iv_loop
-iv_done:
-        pop     r24
-        pop     r23
+        mov     r6, r10                 ; LBA
+        and     r8, r4, #0xFF           ; count
+        call    ata_verify_sector
         ; fall through
 
 ; r5 = 0 / error code from the ATA routine; AL = r4 on success, 0 on error
@@ -1041,6 +1026,10 @@ ide_wait_bsy_loop:
 ;----------------------------------------------------------------------------;
 ; ata_read_sector — read one or more sectors via IDE PIO
 ;
+; One READ SECTORS command per 256 sectors; each sector is waited for (BSY
+; clear, DRQ set) and moved 8 bytes at a time (the data register streams a
+; 64-bit load as 8 consecutive bytes).
+;
 ; Input:
 ;   r5 = drive index (0=master, 1=slave)
 ;   r6 = LBA [31:0]
@@ -1051,7 +1040,7 @@ ide_wait_bsy_loop:
 ; Output:
 ;   r5 = 0 on success, IDE error byte on failure
 ;
-; Clobbers: r10, r11, r20–r23
+; Clobbers: r10, r11, r20–r24 (saved)
 ;----------------------------------------------------------------------------;
 ata_read_sector:
         push    r1
@@ -1059,6 +1048,7 @@ ata_read_sector:
         push    r21
         push    r22
         push    r23
+        push    r24
 
         mov     r20, r5                 ; drive
         mov     r21, r6                 ; current LBA
@@ -1068,14 +1058,18 @@ ata_read_sector:
         beq     ata_rs_bad_count
 
 ata_rs_loop:
-        call    ide_select              ; sets up Drive/Head + LBA regs (r20, r21)
+        call    ide_select              ; Drive/Head + LBA regs (r20, r21)
+        call    ide_chunk               ; r24 = sectors in this command, count reg set
 
         ; issue READ SECTORS command
         ldi     r11, #IDE_CMD
         add     r10, r14, r11
         ldi     r11, #IDE_CMD_READ
         st.8    [r10], r11
+        add     r21, r21, r24           ; LBA / count after this command
+        sub     r22, r22, r24
 
+ata_rs_sector:
         call    ide_wait_bsy            ; r11 = status after BSY clears
 
         ; check ERR bit
@@ -1088,22 +1082,22 @@ ata_rs_loop:
         cmp     r10, r0
         beq     ata_rs_error
 
-        ; read 512 bytes from data register into buffer
+        ; read 512 bytes from data register into buffer, 8 at a time
         ldi     r11, #IDE_DATA
         add     r10, r14, r11           ; r10 = IDE data reg address (constant in loop)
-        ldi     r11, #512
+        ldi     r11, #64
 ata_rs_data:
-        ld.8    r5, [r10]              ; read byte from IDE data port
-        st.8    [r23], r5              ; store to buffer
-        add     r23, r23, #1
+        ld.64   r5, [r10]               ; 8 bytes from the IDE data port
+        st.64   [r23], r5               ; store to buffer
+        add     r23, r23, #8
         sub     r11, r11, #1
         cmp     r11, r0
         bne     ata_rs_data
 
-        ; advance to next sector
-        add     r21, r21, #1
-        sub     r22, r22, #1
-        cmp     r22, r0
+        sub     r24, r24, #1            ; next sector of this command
+        cmp     r24, r0
+        bne     ata_rs_sector
+        cmp     r22, r0                 ; next command
         bne     ata_rs_loop
 
         ; re-enable IRQs
@@ -1114,6 +1108,7 @@ ata_rs_data:
         ldi     r5, #0
         ldi     r10, #BDA_HD_LAST_ST
         st.8    [r10], r0
+        pop     r24
         pop     r23
         pop     r22
         pop     r21
@@ -1137,6 +1132,7 @@ ata_rs_err_store:
         ldi     r11, #IDE_DEVCTL
         add     r10, r14, r11
         st.8    [r10], r0              ; re-enable IRQs
+        pop     r24
         pop     r23
         pop     r22
         pop     r21
@@ -1145,11 +1141,30 @@ ata_rs_err_store:
         ret
 
 ;----------------------------------------------------------------------------;
+; ide_chunk — sectors for the next command: r24 = min(r22, 256), written to
+; the sector count register (256 is written as 0).
+; Clobbers: r10, r11
+;----------------------------------------------------------------------------;
+ide_chunk:
+        ldi     r24, #256
+        cmp     r22, r24
+        bgeu    ide_chunk_set
+        mov     r24, r22
+ide_chunk_set:
+        and     r11, r24, #0xFF
+        ldi     r10, #IDE_COUNT
+        add     r10, r14, r10
+        st.8    [r10], r11
+        ret
+
+;----------------------------------------------------------------------------;
 ; ata_write_sector — write one or more sectors via IDE PIO
+;
+; One WRITE SECTORS command per 256 sectors, 8 bytes per data-port store.
 ;
 ; Input:  r5=drive, r6=LBA_lo, r7=LBA_hi (ignored), r8=count, r9=source buf
 ; Output: r5=0 success / IDE error byte on failure
-; Clobbers: r10, r11, r12, r20–r23
+; Clobbers: r10, r11, r12, r20–r24 (saved)
 ;----------------------------------------------------------------------------;
 ata_write_sector:
         push    r1
@@ -1157,6 +1172,7 @@ ata_write_sector:
         push    r21
         push    r22
         push    r23
+        push    r24
 
         mov     r20, r5
         mov     r21, r6
@@ -1167,46 +1183,49 @@ ata_write_sector:
 
 ata_ws_loop:
         call    ide_select
+        call    ide_chunk               ; r24 = sectors in this command
 
         ; issue WRITE SECTORS command
         ldi     r11, #IDE_CMD
         add     r10, r14, r11
         ldi     r11, #IDE_CMD_WRITE
         st.8    [r10], r11
+        add     r21, r21, r24
+        sub     r22, r22, r24
 
-        ; wait for DRQ before writing data
-        ldi     r11, #IDE_STATUS
-        add     r10, r14, r11
-ata_ws_drq_poll:
-        ld.8    r11, [r10]
+ata_ws_sector:
+        ; wait for the drive to ask for this sector (BSY clear, DRQ set)
+        call    ide_wait_bsy            ; r11 = status
         and     r12, r11, #IDE_ERR_BIT  ; drive refused (read-only / absent)
         cmp     r12, r0
         bne     ata_ws_error
         and     r11, r11, #IDE_DRQ
         cmp     r11, r0
-        beq     ata_ws_drq_poll
+        beq     ata_ws_error
 
-        ; write 512 bytes to data register
+        ; write 512 bytes to data register, 8 at a time
         ldi     r11, #IDE_DATA
         add     r10, r14, r11
-        ldi     r11, #512
+        ldi     r11, #64
 ata_ws_data:
-        ld.8    r5, [r23]              ; read from source buffer
-        st.8    [r10], r5              ; write to IDE data port
-        add     r23, r23, #1
+        ld.64   r5, [r23]               ; 8 bytes from the source buffer
+        st.64   [r10], r5               ; to the IDE data port
+        add     r23, r23, #8
         sub     r11, r11, #1
         cmp     r11, r0
         bne     ata_ws_data
 
-        ; wait for BSY to clear after the write
+        sub     r24, r24, #1
+        cmp     r24, r0
+        bne     ata_ws_sector
+
+        ; wait for BSY to clear after the command's last sector
         call    ide_wait_bsy            ; r11 = status
 
         and     r10, r11, #IDE_ERR_BIT
         cmp     r10, r0
         bne     ata_ws_error
 
-        add     r21, r21, #1
-        sub     r22, r22, #1
         cmp     r22, r0
         bne     ata_ws_loop
 
@@ -1217,6 +1236,7 @@ ata_ws_data:
         ldi     r5, #0
         ldi     r10, #BDA_HD_LAST_ST
         st.8    [r10], r0
+        pop     r24
         pop     r23
         pop     r22
         pop     r21
@@ -1240,7 +1260,56 @@ ata_ws_err_store:
         ldi     r11, #IDE_DEVCTL
         add     r10, r14, r11
         st.8    [r10], r0
+        pop     r24
         pop     r23
+        pop     r22
+        pop     r21
+        pop     r20
+        pop     r1
+        ret
+
+;----------------------------------------------------------------------------;
+; ata_verify_sector — READ VERIFY SECTORS: the drive checks the range, no
+; data moves (INT 13h AH=04h; FORMAT verifies every track this way).
+;
+; Input:  r5=drive, r6=LBA, r8=count (1–256)
+; Output: r5=0 success / IDE error byte on failure
+; Clobbers: r10, r11, r20–r22 (saved)
+;----------------------------------------------------------------------------;
+ata_verify_sector:
+        push    r1
+        push    r20
+        push    r21
+        push    r22
+        push    r24
+
+        mov     r20, r5
+        mov     r21, r6
+        mov     r22, r8
+        call    ide_select
+        call    ide_chunk               ; count register = r8
+        ldi     r11, #IDE_CMD
+        add     r10, r14, r11
+        ldi     r11, #IDE_CMD_VERIFY
+        st.8    [r10], r11
+        call    ide_wait_bsy            ; r11 = status
+        and     r10, r11, #IDE_ERR_BIT
+        cmp     r10, r0
+        bne     avs_error
+        ldi     r5, #0
+        bra     avs_done
+avs_error:
+        ldi     r11, #IDE_ERR
+        add     r10, r14, r11
+        ld.8    r5, [r10]
+        cmp     r5, r0
+        bne     avs_done
+        ldi     r5, #0x04
+avs_done:
+        ldi     r11, #IDE_DEVCTL        ; re-enable IRQs
+        add     r10, r14, r11
+        st.8    [r10], r0
+        pop     r24
         pop     r22
         pop     r21
         pop     r20
