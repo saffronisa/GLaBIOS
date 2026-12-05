@@ -296,7 +296,7 @@ DMA2_MASK       equ     0x06    ; mask channel 2   (bit2=1, bits1:0=10)
 ; New AtaIdeDevice uses byte-at-a-time PIO at PLATFORM_BASE offsets.
 ; IRQ line 14 (primary ATA); suppress with nIEN during PIO transfers.
 ;----------------------------------------------------------------------------;
-IDE_DATA        equ     0x1F0   ; data register — byte PIO, 512 per sector
+IDE_DATA        equ     0x1F0   ; data register: byte stream, ld.64/st.64 move 8 bytes
 IDE_ERR         equ     0x1F1   ; error register (read) / features (write)
 IDE_COUNT       equ     0x1F2   ; sector count (0 = 256)
 IDE_LBA0        equ     0x1F3   ; LBA bits [7:0]
@@ -314,6 +314,7 @@ IDE_ERR_BIT     equ     0x01    ; status: error
 
 IDE_CMD_READ    equ     0x20    ; READ SECTORS (LBA28)
 IDE_CMD_WRITE   equ     0x30    ; WRITE SECTORS (LBA28)
+IDE_CMD_VERIFY  equ     0x40    ; READ VERIFY SECTORS (LBA28, no data)
 IDE_CMD_IDENT   equ     0xEC    ; IDENTIFY DEVICE
 
 IDE_DRVHD_BASE  equ     0xE0    ; Drive/Head base: LBA mode + always-1 bits
