@@ -42,7 +42,7 @@
 ;  - David W. Plummer
 ;----------------------------------------------------------------------------;
 ; Build: make
-; Run:   yardland --rom type=firmware,file=glabios.bin,addr=0xf0000
+; Run:   yardland --rom type=firmware,file=GLaBIOS/bios.bin,addr=0xf0000
 ;----------------------------------------------------------------------------;
 ; POST Error Beep messages:
 ;
@@ -403,6 +403,7 @@ X86ACCEL_IRQ_EOI   equ  0x68        ; W: bit 8 = the guest waits for a key (INT 
 X86ACCEL_CFG_CPU   equ  0x6C        ; RW: bits 0-3 CPU profile, bits 8-15 CPUID max-leaf limit (x86accel.md s.15)
 X86ACCEL_CFG_FEAT  equ  0x70        ; RW: guest devices (bit 0 COM1 mouse, 1 CMOS, 2 IDE, 3 PIT IRQ0)
 X86ACCEL_CFG_INFO  equ  0x74        ; R: bit 0 KVM usable, bits 8-15 revision, bits 16-31 guest pages
+X86ACCEL_CFG_SPEED equ  0x78        ; RW: vCPU duty cycle in percent, 0 = uncapped (revision 3+)
 
 ;----------------------------------------------------------------------------;
 ; Firmware settings (cmos.asm, setup.asm; docs/bios.md "CMOS settings")
@@ -418,6 +419,7 @@ CFG_MEM_MB      equ     0x4         ; x86 guest memory in MiB, 0 = all available
 CFG_FLAGS       equ     0x5         ; bit 0: run the VGA BIOS for x86 guests
 CFG_BOOT_PREF   equ     0x6         ; boot menu default: 0 first found, 1 floppy, 2 hard disk, 3 ROM BASIC
 CFG_BOOT_WAIT   equ     0x7         ; boot menu auto-boot seconds, 0 = wait for a key
+CFG_SPEED       equ     0x8         ; x86 CPU speed cap: vCPU duty cycle in percent, 0 = full speed
 CFG_CSUM        equ     0xF         ; block sums to 0
 CFG_CPU_COUNT   equ     4
 CFG_FEAT_DEFAULT equ    0x0F
