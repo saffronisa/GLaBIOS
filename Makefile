@@ -32,7 +32,11 @@ all: $(OUT)
 $(OUT): $(SRCS)
 	$(VASM) $(VASMFLAGS) -L $(LST) -o $(OUT) $(SRC)
 
+# clean moves the build outputs into trash/ instead of deleting them
+# (destructive-command policy). Each clean overwrites the previous copy there.
 clean:
-	rm -f $(OUT) $(LST)
+	mkdir -p trash
+	-mv -f -- bios.bin trash/
+	-mv -f -- bios.lst trash/
 
 .PHONY: all clean
