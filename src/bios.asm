@@ -72,7 +72,7 @@ CPU_SAFFRON             equ     'S'
 ; embedded inline in db directives below; these are documentation only)
 ;   VER_NAME  = "GLaBIOS"
 ;   VER_NUM   = "0.4.3"     ; upstream GLaBIOS release this edition forked from
-;   SAFFRON   = "2026.6.2"  ; Saffron Edition version (CalVer YYYY.M.MINOR)
+;   SAFFRON   = "2026.12.0" ; Saffron Edition version (CalVer YYYY.M.MINOR)
 ;   VER_DATE  = "04/10/26"     ; MM/DD/YY
 ;   COPY_YEAR = "2022-26"
 ;----------------------------------------------------------------------------;
