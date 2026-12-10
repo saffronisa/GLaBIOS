@@ -77,8 +77,8 @@ PS2_OVERRUN     equ     0xFF
 ;----------------------------------------------------------------------------;
 ; POST_KB_RESET — keyboard reset sequence, POST step [31]
 ;----------------------------------------------------------------------------;
-; Sends 0xFF reset command to PS/2 data port and waits for the BAT completion
-; code 0xAA.  Sets KBF3_KEEN in BDA_EKB_FLAGS1 if a 101-key enhanced keyboard
+; Sends 0xFF reset command to PS/2 data port, skips the ACK (0xFA) and waits
+; for the BAT completion code 0xAA.  Sets KBF3_KEEN in BDA_EKB_FLAGS1 if a 101-key enhanced keyboard
 ; is detected (0xAB ID byte follows BAT on enhanced keyboards).
 ;
 ; On BAT failure: sets PFLAGS_PKI in r28 (POST flags register).
@@ -109,6 +109,10 @@ pkr_wait:
 
         add     r10, r14, #PS2_DATA
         ld.8    r11, [r10]
+
+        ldi     r10, #0xFA          ; the keyboard ACKs FFh before the BAT
+        cmp     r11, r10            ; result: keep waiting for it
+        beq     pkr_wait
 
         ldi     r10, #PS2_BAT_OK
         cmp     r11, r10
