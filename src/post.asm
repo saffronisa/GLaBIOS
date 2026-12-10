@@ -673,7 +673,7 @@ bios_vid_cls_post:
 ; POST screen string constants
 ;----------------------------------------------------------------------------;
 str_post_header:
-        asciiz  "GLaBIOS Saffron 2026.6.2 -- POST"
+        asciiz  "GLaBIOS Saffron 2026.12.0 -- POST"
 str_lbl_ram:
         asciiz  "RAM: "
 str_lbl_hiram:

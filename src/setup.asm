@@ -1496,7 +1496,7 @@ ch_bootwait:
 
 s_su_brand:     asciiz  "SAFFRON"
 s_su_title:     asciiz  "  Firmware Setup"
-s_su_version:   asciiz  "GLaBIOS 2026.6.2"
+s_su_version:   asciiz  "GLaBIOS 2026.12.0"
 s_su_hint:      asciiz  "Arrows Enter +/-"
 s_btn_save:     asciiz  "F10 Save & Reset"
 s_btn_exit:     asciiz  "Esc Discard & Exit"
